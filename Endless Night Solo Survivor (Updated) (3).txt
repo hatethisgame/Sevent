@@ -51,7 +51,91 @@ local ARMOR_RANK = {
   ["Light Armor"] = 1, ["Medium Armor"] = 2, ["Heavy Armor"] = 3
 }
 
+local SHOOT_RANGE = 50
+local CRATE_GIVEUP_SECONDS = 12
+local OPEN_SPACE_MAX_EXIT_SECONDS = 4
+local CLOSE_ZOMBIE_ENGAGE_DIST = 18
+
 local function getChar() return lp.Character end
+
+local function isMediumAmmoType(ammoType)
+  if type(ammoType) ~= "string" then return false end
+  local lower = ammoType:lower()
+  return lower == "medium" or lower:find("medium") ~= nil
+end
+
+local function buildWorldFilter(char)
+  local params = RaycastParams.new()
+  params.FilterType = Enum.RaycastFilterType.Exclude
+  local exclude = {}
+  if char then table.insert(exclude, char) end
+  local charsFolder = workspace:FindFirstChild("Characters")
+  if charsFolder then table.insert(exclude, charsFolder) end
+  local droppedFolder = workspace:FindFirstChild("DroppedItems")
+  if droppedFolder then table.insert(exclude, droppedFolder) end
+  params.FilterDescendantsInstances = exclude
+  params.IgnoreWater = true
+  return params
+end
+
+local function measureOpennessAt(pos, char)
+  local params = buildWorldFilter(char)
+  local origin = pos + Vector3.new(0, 2, 0)
+  local minWallDist = 999
+  local totalWallDist = 0
+  local dirs = 12
+  for i = 0, dirs - 1 do
+    local ang = (i / dirs) * math.pi * 2
+    local dir = Vector3.new(math.cos(ang), 0, math.sin(ang)) * 18
+    local res = workspace:Raycast(origin, dir, params)
+    local d = res and (res.Position - origin).Magnitude or 18
+    if d < minWallDist then minWallDist = d end
+    totalWallDist = totalWallDist + d
+  end
+
+  local ceilRes = workspace:Raycast(origin, Vector3.new(0, 28, 0), params)
+  local hasCeiling = ceilRes ~= nil
+  local ceilingHeight = ceilRes and (ceilRes.Position.Y - origin.Y) or 28
+  local score = (totalWallDist / dirs) + (minWallDist * 1.25) + (hasCeiling and -8 or 12)
+  return {
+    minWallDist = minWallDist,
+    avgWallDist = totalWallDist / dirs,
+    hasCeiling = hasCeiling,
+    ceilingHeight = ceilingHeight,
+    score = score,
+  }
+end
+
+local function isCrampedSpace(pos, char)
+  local info = measureOpennessAt(pos, char)
+  if info.minWallDist < 7.5 then return true, info end
+  if info.hasCeiling and info.ceilingHeight < 14 and info.avgWallDist < 11 then return true, info end
+  return false, info
+end
+
+local function findOpenOutdoorSpot(myPos, char)
+  local bestPos = nil
+  local bestScore = -999
+  local radii = { 16, 26, 38 }
+  local samples = 16
+
+  for _, r in ipairs(radii) do
+    for i = 0, samples - 1 do
+      local ang = (i / samples) * math.pi * 2
+      local candidate = myPos + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r)
+      local info = measureOpennessAt(candidate, char)
+      if info.minWallDist >= 8.5 and (not info.hasCeiling or info.ceilingHeight >= 15) then
+        local adjusted = info.score - (r * 0.15)
+        if adjusted > bestScore then
+          bestScore = adjusted
+          bestPos = candidate
+        end
+      end
+    end
+  end
+
+  return bestPos
+end
 
 local function isOwnedByLocalPlayer(obj)
   if not obj then return false end
@@ -153,7 +237,9 @@ local function getBestGun(requireAmmo)
             reserve = lp.Ammo:GetAttribute(ammoType) or 0
           end
           if not requireAmmo or mag > 0 or reserve > 0 then
-            local sc = GUN_RANK[t.Name] or 20
+            local baseRank = GUN_RANK[t.Name] or 20
+            local mediumBonus = isMediumAmmoType(ammoType) and 200 or 0
+            local sc = baseRank + mediumBonus
             if sc > bestScore then bestScore = sc; best = t end
           end
         end
@@ -163,12 +249,12 @@ local function getBestGun(requireAmmo)
   return best, bestScore
 end
 
-local function findSupplyCrate()
+local function findSupplyCrate(blacklist, now)
   local map = workspace:FindFirstChild("Map")
   local special = map and map:FindFirstChild("Special")
   if not special then return nil, nil, nil end
   for _, c in ipairs(special:GetChildren()) do
-    if c.Name:lower():find("supply") or c.Name:lower():find("crate") then
+    if (not blacklist or not blacklist[c] or blacklist[c] < now) and (c.Name:lower():find("supply") or c.Name:lower():find("crate")) then
       local prompt = c:FindFirstChildWhichIsA("ProximityPrompt", true)
       if prompt and prompt.Enabled then
         return c, prompt, c:GetPivot().Position
@@ -189,6 +275,10 @@ local lastCrateFire = 0
 local lastVote = 0
 local stuckTicks = 0
 local itemBlacklist = {}
+local activeCrateObj = nil
+local activeCrateStart = 0
+local exitingBuildingSince = 0
+local outdoorTargetSpot = nil
 local currentTargetKey = nil
 local currentWaypoints = {}
 local currentWpIdx = 1
@@ -207,7 +297,6 @@ task.spawn(function()
     local isReallyDead = isGameOver or (char0 and char0:GetAttribute("Dead") == true) or (hum0 and hum0.Health <= 0)
 
     if not isReallyDead then
-      -- Player is alive; reset revive-in-progress timestamp so subsequent deaths respond immediately
       getgenv().__LAST_DRONE_REVIVE_TIME = 0
       queuedRetry = false
     else
@@ -216,7 +305,6 @@ task.spawn(function()
       local lastReviveTime = getgenv().__LAST_DRONE_REVIVE_TIME or 0
       local isRevivingNow = healingDrone and not isGameOver and lastReviveTime > 0 and (now - lastReviveTime) < 4.5
 
-      -- 1) If drone revive is ready (CD <= 0) and not GameOver, record timestamp and wait for drone to trigger
       if healingDrone and not isGameOver and selfReviveCD <= 0 then
         if lastReviveTime == 0 then
           getgenv().__LAST_DRONE_REVIVE_TIME = now
@@ -225,13 +313,11 @@ task.spawn(function()
         continue
       end
 
-      -- 2) If drone just triggered revive, wait briefly for health/state to update
       if isRevivingNow then
         task.wait(0.15)
         continue
       end
 
-      -- 3) If no drone, GameOver, or ability is on cooldown > 59 seconds when dead, press Play Again immediately
       local shouldPlayAgain = (not healingDrone) or isGameOver or (selfReviveCD > 59)
 
       if shouldPlayAgain then
@@ -286,7 +372,7 @@ task.spawn(function()
     -- 2. Scan zombies
     local myPos = hrp.Position
     local repulse = Vector3.zero
-    local nearestZombie, nearestDist = nil, 999
+    local nearestZombie, nearestZombiePos, nearestDist = nil, nil, 999
     local nearbyTargets = {}
     local charsFolder = workspace:FindFirstChild("Characters")
     if charsFolder then
@@ -296,22 +382,45 @@ task.spawn(function()
           local diff = myPos - zPos
           local flat = Vector3.new(diff.X, 0, diff.Z)
           local d = flat.Magnitude
-          if d < nearestDist then nearestDist = d; nearestZombie = m end
+          if d < nearestDist then
+            nearestDist = d
+            nearestZombie = m
+            nearestZombiePos = zPos
+          end
           if d < 12 then table.insert(nearbyTargets, m) end
-          if d < 55 and d > 0.1 then
+          if d < 32 and d > 0.1 then
             local weight = 1 / (d * d)
             if m.Name == "Runner" or m.Name == "Spitter" or m.Name == "Bloater" or m.Name == "Leaper" then
               weight = weight * 2.2
             end
-            repulse = repulse + flat.Unit * weight * 150
+            repulse = repulse + flat.Unit * weight * 90
           end
         end
       end
     end
 
-    -- 3. Open Supply Crate if nearby & auto-pickup items (<= 12 studs)
-    local crateModel, cratePrompt, cratePos = findSupplyCrate()
-    if cratePrompt and cratePos and (cratePos - myPos).Magnitude <= 14 and now - lastCrateFire > 0.5 then
+    -- 3. Open Supply Crate even if zombies are near + give up if still not opened within 10-15s
+    local crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now)
+    if crateModel then
+      if activeCrateObj ~= crateModel then
+        activeCrateObj = crateModel
+        activeCrateStart = now
+      elseif (now - activeCrateStart) >= CRATE_GIVEUP_SECONDS then
+        itemBlacklist[crateModel] = now + 30
+        activeCrateObj = nil
+        activeCrateStart = 0
+        if currentTargetKey == crateModel then
+          currentTargetKey = nil
+          currentWaypoints = {}
+        end
+        crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now)
+      end
+    else
+      activeCrateObj = nil
+      activeCrateStart = 0
+    end
+
+    if crateModel and cratePrompt and cratePos and (cratePos - myPos).Magnitude <= 14 and now - lastCrateFire > 0.35 then
       lastCrateFire = now
       pcall(function() fireproximityprompt(cratePrompt) end)
     end
@@ -337,7 +446,7 @@ task.spawn(function()
             shouldTake = true
           elseif (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then
             shouldTake = true
-          elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then
+          elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= (myBestGunScore % 200) then
             shouldTake = true
           elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then
             shouldTake = true
@@ -349,19 +458,66 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement: Kite if zombies near, else Pathfind to Supply Crate or best loot
-    if nearestDist <= 28 then
-      local centerBias = Vector3.new(-myPos.X, 0, -myPos.Z)
-      if centerBias.Magnitude > 250 then centerBias = centerBias.Unit * 0.7 else centerBias = Vector3.zero end
-      local moveDir = repulse + centerBias
-      if moveDir.Magnitude < 0.05 then
-        local angle = now * 0.7
-        moveDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+    -- 4. Movement:
+    -- Priority:
+    --   a) Open nearby crate if within <= 18 studs (even when zombies are present)
+    --   b) When remaining zombies are present and character is in a cramped/indoor space, move outside to open space first
+    --   c) Engage/clear remaining zombies in open space
+    --   d) Pathfind to crate / best loot
+    local crampedNow = isCrampedSpace(myPos, char)
+    local shouldExitToOpenSpace = false
+    if nearestZombie and nearestDist > CLOSE_ZOMBIE_ENGAGE_DIST then
+      if crampedNow then
+        if exitingBuildingSince == 0 then
+          exitingBuildingSince = now
+        end
+        if (now - exitingBuildingSince) < OPEN_SPACE_MAX_EXIT_SECONDS then
+          shouldExitToOpenSpace = true
+        end
+      else
+        exitingBuildingSince = 0
+        outdoorTargetSpot = nil
       end
-      hum:MoveTo(myPos + moveDir.Unit * 24)
     else
-      local targetObj, targetPos = nil, nil
-      if crateModel and cratePos and (not itemBlacklist[crateModel] or itemBlacklist[crateModel] < now) then
+      exitingBuildingSince = 0
+      outdoorTargetSpot = nil
+    end
+
+    local targetObj, targetPos = nil, nil
+    if crateModel and cratePos and (cratePos - myPos).Magnitude <= 18 then
+      targetObj = crateModel
+      targetPos = cratePos
+      hum:MoveTo(targetPos)
+    elseif shouldExitToOpenSpace then
+      if not outdoorTargetSpot or (outdoorTargetSpot - myPos).Magnitude < 4 or isCrampedSpace(outdoorTargetSpot, char) then
+        outdoorTargetSpot = findOpenOutdoorSpot(myPos, char)
+      end
+      if outdoorTargetSpot then
+        hum:MoveTo(outdoorTargetSpot)
+      else
+        local awayZombie = nearestZombiePos and (myPos - nearestZombiePos) or Vector3.new(1, 0, 0)
+        local flatAway = Vector3.new(awayZombie.X, 0, awayZombie.Z)
+        hum:MoveTo(myPos + (flatAway.Magnitude > 0.1 and flatAway.Unit or Vector3.new(1, 0, 0)) * 22)
+      end
+    elseif nearestZombie and nearestZombiePos then
+      if nearestDist <= 14 then
+        local centerBias = Vector3.new(-myPos.X, 0, -myPos.Z)
+        if centerBias.Magnitude > 250 then centerBias = centerBias.Unit * 0.7 else centerBias = Vector3.zero end
+        local moveDir = repulse + centerBias
+        if moveDir.Magnitude < 0.05 then
+          local angle = now * 0.7
+          moveDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+        end
+        hum:MoveTo(myPos + moveDir.Unit * 16)
+      else
+        local toZombie = nearestZombiePos - myPos
+        local flatToZombie = Vector3.new(toZombie.X, 0, toZombie.Z)
+        if flatToZombie.Magnitude > 0.1 then
+          hum:MoveTo(myPos + flatToZombie.Unit * math.min(flatToZombie.Magnitude, 24))
+        end
+      end
+    else
+      if crateModel and cratePos then
         targetObj = crateModel
         targetPos = cratePos
       elseif droppedFolder then
@@ -380,7 +536,7 @@ task.spawn(function()
                 if it == "Food" and hunger < 75 then prio = 140
                 elseif (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then prio = 125
                 elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then prio = 120
-                elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then prio = 115
+                elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > (myBestGunScore % 200) then prio = 115
                 elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then prio = 105
                 elseif it == "Ammo" then prio = 55
                 elseif it == "Resource" then prio = 45
@@ -449,11 +605,11 @@ task.spawn(function()
       stuckTicks = 0
     end
 
-    -- 5. Combat: Shoot with best Gun if zombies within 90 studs, else Melee
+    -- 5. Combat: Shoot with best Gun (preferring Medium ammo) within 50 studs, else Melee
     if not usingMed and nearestZombie then
       local gun = getBestGun(true)
       local usedGun = reloading
-      if gun and nearestDist <= 90 then
+      if gun and nearestDist <= SHOOT_RANGE then
         local stats = gun:FindFirstChild("Stats")
         if stats and not stats:GetAttribute("Projectile") then
           local mag = gun:GetAttribute("Ammo") or 0
@@ -465,7 +621,6 @@ task.spawn(function()
           elseif ammoType and lp:FindFirstChild("Ammo") then
             reserve = lp.Ammo:GetAttribute(ammoType) or 0
           end
-          -- Reload when mag empty (if reserve > 0), or proactively when low (<= 20% of Capacity) and no immediate threat
           local magLow = mag <= math.max(1, math.floor(maxMag * 0.2))
           local needReload = (mag <= 0 or (magLow and nearestDist > 20)) and mag < maxMag and reserve > 0
           if needReload and not reloading then
@@ -530,7 +685,7 @@ task.spawn(function()
                   local aimPos = targetPart.Position
                   local pellets = math.max(1, stats:GetAttribute("Pellets") or 1)
                   local pen = (stats:GetAttribute("Penetration") or 0) + (char:GetAttribute("GunPenetration") or 0)
-                  local rng = stats:GetAttribute("BulletRange") or 1000
+                  local rng = math.min(stats:GetAttribute("BulletRange") or SHOOT_RANGE, SHOOT_RANGE)
                   local hitTable = {}
 
                   for p = 1, pellets do
