@@ -513,36 +513,61 @@ task.spawn(function()
             usedGun = true
             if gun.Parent ~= char then
               hum:EquipTool(gun)
-            else
+              task.wait(0.08)
+            end
+
+            if gun.Parent == char then
               local fireRate = (stats:GetAttribute("FireRate") or 60) * (1 + (char:GetAttribute("FireRate") or 0))
-              if now - lastShot >= 60 / fireRate then
-                lastShot = now
+              if now - lastShot >= 60 / math.max(1, fireRate) then
                 local barrel = gun:FindFirstChild("Barrel")
-                local origin = barrel and barrel.WorldPosition or (myPos + Vector3.new(0, 1.5, 0))
-                local targetPart = nearestZombie:FindFirstChild("Head") or nearestZombie:FindFirstChild("Torso") or nearestZombie.PrimaryPart
-                if targetPart then
+                local origin = (barrel and barrel:IsA("BasePart") and barrel.WorldPosition) or (myPos + Vector3.new(0, 1.5, 0))
+                local targetPart = nearestZombie:FindFirstChild("Head")
+                  or nearestZombie:FindFirstChild("Torso")
+                  or nearestZombie:FindFirstChild("UpperTorso")
+                  or nearestZombie.PrimaryPart
+
+                if targetPart and targetPart:IsA("BasePart") then
                   local aimPos = targetPart.Position
-                  local pellets = stats:GetAttribute("Pellets") or 1
+                  local pellets = math.max(1, stats:GetAttribute("Pellets") or 1)
                   local pen = (stats:GetAttribute("Penetration") or 0) + (char:GetAttribute("GunPenetration") or 0)
                   local rng = stats:GetAttribute("BulletRange") or 1000
                   local hitTable = {}
+
                   for p = 1, pellets do
-                    local hitData, rayRes, _, effRes = Bullet.BulletHitscan(origin, aimPos, {
-                      Attacker = char,
-                      Penetration = pen,
-                      Range = rng,
-                    })
+                    local okHit, hitData, rayRes, _, effRes = pcall(function()
+                      return Bullet.BulletHitscan(origin, aimPos, {
+                        Attacker = char,
+                        Penetration = pen,
+                        Range = rng,
+                      })
+                    end)
+
+                    local hitPos = (okHit and rayRes and rayRes.Position) or aimPos
+                    local hitNormal = (okHit and rayRes and rayRes.Normal) or ((origin - aimPos).Magnitude > 0.001 and (origin - aimPos).Unit or Vector3.yAxis)
+                    local hitInst = (okHit and rayRes and rayRes.Instance) or targetPart
+
                     hitTable[p] = {
-                      Target = rayRes and rayRes.Position or aimPos,
-                      HitData = hitData,
-                      EffectResults = effRes
+                      Target = hitPos,
+                      Position = hitPos,
+                      Normal = hitNormal,
+                      Instance = hitInst,
+                      Part = hitInst,
+                      HitData = okHit and hitData or nil,
+                      EffectResults = okHit and effRes or nil,
                     }
                   end
-                  shotCounter = shotCounter + 1
-                  gun:SetAttribute("Ammo", mag - 1)
+
                   local shootRemote = gun:FindFirstChild("Shoot")
-                  if shootRemote then
-                    pcall(function() shootRemote:FireServer(origin, hitTable, 0, shotCounter) end)
+                  if shootRemote and shootRemote:IsA("RemoteEvent") then
+                    lastShot = now
+                    shotCounter = shotCounter + 1
+                    local fired = pcall(function()
+                      shootRemote:FireServer(origin, hitTable, 0, shotCounter)
+                    end)
+                    if fired then
+                      local nextMag = math.max(0, (gun:GetAttribute("Ammo") or mag) - 1)
+                      gun:SetAttribute("Ammo", nextMag)
+                    end
                   end
                 end
               end
