@@ -52,7 +52,6 @@ local ARMOR_RANK = {
 }
 
 local SHOOT_RANGE = 50
-local CRATE_GIVEUP_SECONDS = 12
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local CLOSE_ZOMBIE_ENGAGE_DIST = 18
 
@@ -339,7 +338,7 @@ local function isCrateOpenedOrUnavailable(obj)
   return false
 end
 
-local function findSupplyCrate(blacklist, now, myPos)
+local function findNearestCrate(blacklist, now, myPos)
   local map = workspace:FindFirstChild("Map")
   local containers = {}
   if map then
@@ -370,7 +369,7 @@ local function findSupplyCrate(blacklist, now, myPos)
     end
   end
 
-  return bestCrate, bestPrompt, bestPos
+  return bestCrate, bestPrompt, bestPos, bestDist
 end
 
 local function triggerInstantPrompt(prompt)
@@ -403,8 +402,6 @@ local lastCrateFire = 0
 local lastVote = 0
 local stuckTicks = 0
 local itemBlacklist = {}
-local activeCrateObj = nil
-local activeCrateStart = 0
 local exitingBuildingSince = 0
 local outdoorTargetSpot = nil
 local currentTargetKey = nil
@@ -527,28 +524,9 @@ task.spawn(function()
       end
     end
 
-    -- 3. Open Crate from workspace.Map.Crates instantly (no hold) even if zombies are near + give up after 12s
-    local crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now, myPos)
-    if crateModel then
-      if activeCrateObj ~= crateModel then
-        activeCrateObj = crateModel
-        activeCrateStart = now
-      elseif (now - activeCrateStart) >= CRATE_GIVEUP_SECONDS then
-        itemBlacklist[crateModel] = now + 30
-        activeCrateObj = nil
-        activeCrateStart = 0
-        if currentTargetKey == crateModel then
-          currentTargetKey = nil
-          currentWaypoints = {}
-        end
-        crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now, myPos)
-      end
-    else
-      activeCrateObj = nil
-      activeCrateStart = 0
-    end
-
-    if crateModel and cratePrompt and cratePos and (cratePos - myPos).Magnitude <= 14 and now - lastCrateFire > 0.25 then
+    -- 3. Auto-open nearby crate instantly when passing within 14 studs
+    local crateModel, cratePrompt, cratePos, crateDist = findNearestCrate(itemBlacklist, now, myPos)
+    if crateModel and cratePrompt and crateDist <= 14 and now - lastCrateFire > 0.25 then
       lastCrateFire = now
       triggerInstantPrompt(cratePrompt)
     end
@@ -588,7 +566,7 @@ task.spawn(function()
 
     -- 4. Movement:
     -- Only kite / keep distance & exit cramped buildings during the Remaining Zombies event (when UI timer stops).
-    -- During normal time (timer running), ignore zombie spacing and freely loot / open crates while fighting.
+    -- During normal time (timer running), balance looting and opening crates naturally by score & distance.
     local isRemainingEvent = isRemainingZombiesEventActive(now)
 
     local crampedNow = isCrampedSpace(myPos, char)
@@ -610,12 +588,7 @@ task.spawn(function()
       outdoorTargetSpot = nil
     end
 
-    local targetObj, targetPos = nil, nil
-    if crateModel and cratePos and (cratePos - myPos).Magnitude <= 18 then
-      targetObj = crateModel
-      targetPos = cratePos
-      hum:MoveTo(targetPos)
-    elseif shouldExitToOpenSpace then
+    if shouldExitToOpenSpace then
       if not outdoorTargetSpot or (outdoorTargetSpot - myPos).Magnitude < 4 or isCrampedSpace(outdoorTargetSpot, char) then
         outdoorTargetSpot = findOpenOutdoorSpot(myPos, char)
       end
@@ -644,11 +617,19 @@ task.spawn(function()
         end
       end
     else
-      if crateModel and cratePos then
-        targetObj = crateModel
-        targetPos = cratePos
-      elseif droppedFolder then
-        local bestLoot, bestLootScore = nil, -1
+      local targetObj, targetPos, bestScore = nil, nil, -1
+
+      -- Score nearby crates alongside loot so the bot doesn't tunnel-vision on crates alone
+      if crateModel and cratePos and crateDist < 500 and math.abs(cratePos.Y - myPos.Y) < 16 then
+        local crateScore = 75 - crateDist * 0.25
+        if crateScore > bestScore then
+          bestScore = crateScore
+          targetObj = crateModel
+          targetPos = cratePos
+        end
+      end
+
+      if droppedFolder then
         local _, myBestMeleeScore = getBestMelee()
         local _, myBestGunScore = getBestGun(false)
         for _, item in ipairs(droppedFolder:GetChildren()) do
@@ -665,18 +646,21 @@ task.spawn(function()
                 elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then prio = 120
                 elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > (myBestGunScore % 200) then prio = 115
                 elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then prio = 105
-                elseif it == "Ammo" then prio = 55
-                elseif it == "Resource" then prio = 45
+                elseif it == "Ammo" then prio = 70
+                elseif it == "Resource" then prio = 55
                 end
                 if prio > 0 then
                   local score = prio - d * 0.25
-                  if score > bestLootScore then bestLootScore = score; bestLoot = item; targetPos = p end
+                  if score > bestScore then
+                    bestScore = score
+                    targetObj = item
+                    targetPos = p
+                  end
                 end
               end
             end
           end
         end
-        targetObj = bestLoot
       end
 
       if targetObj and targetPos then
