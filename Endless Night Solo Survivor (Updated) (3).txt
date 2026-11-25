@@ -53,6 +53,41 @@ local ARMOR_RANK = {
 
 local function getChar() return lp.Character end
 
+local function isOwnedByLocalPlayer(obj)
+  if not obj then return false end
+  local uidStr = tostring(lp.UserId)
+  if obj:HasTag(uidStr) then return true end
+  if obj:GetAttribute("OwnerUserId") == lp.UserId or tostring(obj:GetAttribute("Owner") or "") == uidStr then
+    return true
+  end
+  local ownerVal = obj:FindFirstChild("Owner") or obj:FindFirstChild("OwnerUserId")
+  if ownerVal and (ownerVal.Value == lp or ownerVal.Value == lp.UserId or tostring(ownerVal.Value) == uidStr) then
+    return true
+  end
+  return false
+end
+
+local function findHealingDrone()
+  local searchRoots = { workspace }
+  for _, folderName in ipairs({ "Drones", "Characters", "Entities", "Special" }) do
+    local f = workspace:FindFirstChild(folderName)
+    if f then table.insert(searchRoots, f) end
+  end
+  local char = getChar()
+  if char then table.insert(searchRoots, char) end
+
+  for _, root in ipairs(searchRoots) do
+    for _, c in ipairs(root:GetDescendants()) do
+      if c.Name:lower():find("healing") and c.Name:lower():find("drone") then
+        if isOwnedByLocalPlayer(c) or c:GetAttribute("SelfReviveCD") ~= nil then
+          return c
+        end
+      end
+    end
+  end
+  return nil
+end
+
 local function setSprint(char, on)
   if not char then return end
   local hunger = char:GetAttribute("Hunger") or 0
@@ -111,7 +146,12 @@ local function getBestGun(requireAmmo)
           local stats = t:FindFirstChild("Stats")
           local ammoType = stats and stats:GetAttribute("AmmoType")
           local mag = t:GetAttribute("Ammo") or 0
-          local reserve = ammoType and lp:FindFirstChild("Ammo") and (lp.Ammo:GetAttribute(ammoType) or 0) or 0
+          local reserve = 0
+          if ammoType == "Energy" then
+            reserve = math.floor(((char and char:GetAttribute("AlienEnergy")) or 0) / math.max(1, (stats and stats:GetAttribute("AmmoUse")) or 1))
+          elseif ammoType and lp:FindFirstChild("Ammo") then
+            reserve = lp.Ammo:GetAttribute(ammoType) or 0
+          end
           if not requireAmmo or mag > 0 or reserve > 0 then
             local sc = GUN_RANK[t.Name] or 20
             if sc > bestScore then bestScore = sc; best = t end
@@ -154,7 +194,7 @@ local currentWaypoints = {}
 local currentWpIdx = 1
 local lastPathTime = 0
 local lastTargetDist = 999
-local noProgressTicks = 0
+local lastProgressTime = os.clock()
 
 task.spawn(function()
   while isAlive() do
@@ -163,53 +203,49 @@ task.spawn(function()
     -- 0. Auto-Retry on Death / GameOver (Solo)
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
-    local isReallyDead = workspace:GetAttribute("GameOver") or (char0 and char0:GetAttribute("Dead")) or (hum0 and hum0.Health <= 0)
+    local isGameOver = workspace:GetAttribute("GameOver") == true
+    local isReallyDead = isGameOver or (char0 and char0:GetAttribute("Dead") == true) or (hum0 and hum0.Health <= 0)
 
     if not isReallyDead then
       -- Player is alive; reset revive-in-progress timestamp so subsequent deaths respond immediately
       getgenv().__LAST_DRONE_REVIVE_TIME = 0
+      queuedRetry = false
     else
-      -- Find healing drone tagged to this player
-      local healingDrone = nil
-      for _, c in ipairs(workspace:GetChildren()) do
-        if c.Name == "Healing Drone" and c:HasTag(tostring(lp.UserId)) then
-          healingDrone = c
-          break
-        end
-      end
-
+      local healingDrone = findHealingDrone()
       local selfReviveCD = healingDrone and (healingDrone:GetAttribute("SelfReviveCD") or 0) or 0
       local lastReviveTime = getgenv().__LAST_DRONE_REVIVE_TIME or 0
-      local isRevivingNow = healingDrone and lastReviveTime > 0 and (now - lastReviveTime) < 4 and not workspace:GetAttribute("GameOver")
+      local isRevivingNow = healingDrone and not isGameOver and lastReviveTime > 0 and (now - lastReviveTime) < 4.5
 
-      -- 1) If drone revive is ready (CD <= 0), record timestamp and wait for drone to trigger
-      if healingDrone and selfReviveCD <= 0 and not workspace:GetAttribute("GameOver") then
-        getgenv().__LAST_DRONE_REVIVE_TIME = now
-        task.wait(0.2)
+      -- 1) If drone revive is ready (CD <= 0) and not GameOver, record timestamp and wait for drone to trigger
+      if healingDrone and not isGameOver and selfReviveCD <= 0 then
+        if lastReviveTime == 0 then
+          getgenv().__LAST_DRONE_REVIVE_TIME = now
+        end
+        task.wait(0.15)
         continue
       end
 
       -- 2) If drone just triggered revive, wait briefly for health/state to update
       if isRevivingNow then
-        task.wait(0.2)
+        task.wait(0.15)
         continue
       end
 
-      -- 3) If no drone or ability is on cooldown > 59 seconds when dead, press Play Again immediately
-      local shouldPlayAgain = (not healingDrone) or (selfReviveCD > 59) or workspace:GetAttribute("GameOver")
+      -- 3) If no drone, GameOver, or ability is on cooldown > 59 seconds when dead, press Play Again immediately
+      local shouldPlayAgain = (not healingDrone) or isGameOver or (selfReviveCD > 59)
 
       if shouldPlayAgain then
         if not queuedRetry and type(queue_on_teleport) == "function" then
           queuedRetry = true
           pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
         end
-        if #Players:GetPlayers() <= 1 and now - lastVote > 1 then
+        if #Players:GetPlayers() <= 1 and now - lastVote > 0.75 then
           lastVote = now
           pcall(function() VotePlayAgain:FireServer() end)
         end
       end
 
-      task.wait(0.2)
+      task.wait(0.15)
       continue
     end
 
@@ -217,7 +253,7 @@ task.spawn(function()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not (char and hum and hrp and hum.Health > 0) then
-      task.wait(0.25)
+      task.wait(0.2)
       continue
     end
 
@@ -365,19 +401,16 @@ task.spawn(function()
         if targetObj ~= currentTargetKey then
           currentTargetKey = targetObj
           lastTargetDist = dToTarget
-          noProgressTicks = 0
+          lastProgressTime = now
           lastPathTime = 0
         else
           if dToTarget < lastTargetDist - 1.5 then
             lastTargetDist = dToTarget
-            noProgressTicks = 0
-          else
-            noProgressTicks = noProgressTicks + 1
-            if noProgressTicks > 35 then
-              itemBlacklist[targetObj] = now + 25
-              currentTargetKey = nil
-              currentWaypoints = {}
-            end
+            lastProgressTime = now
+          elseif now - lastProgressTime > 4.5 then
+            itemBlacklist[targetObj] = now + 25
+            currentTargetKey = nil
+            currentWaypoints = {}
           end
         end
 
@@ -428,7 +461,7 @@ task.spawn(function()
           local maxMag = stats:GetAttribute("Capacity") or 30
           local reserve = 0
           if ammoType == "Energy" then
-            reserve = math.floor((char:GetAttribute("AlienEnergy") or 0) / (stats:GetAttribute("AmmoUse") or 1))
+            reserve = math.floor((char:GetAttribute("AlienEnergy") or 0) / math.max(1, (stats:GetAttribute("AmmoUse") or 1)))
           elseif ammoType and lp:FindFirstChild("Ammo") then
             reserve = lp.Ammo:GetAttribute(ammoType) or 0
           end
@@ -454,7 +487,7 @@ task.spawn(function()
                   local reloadOne = gun:FindFirstChild("ReloadOne")
                   local indivTime = (stats:GetAttribute("ReloadIndividualTime") or 0.5) / spd
                   while isAlive() and gun.Parent == char and (gun:GetAttribute("Ammo") or 0) < maxMag do
-                    local curRes = (ammoType == "Energy") and math.floor((char:GetAttribute("AlienEnergy") or 0) / (stats:GetAttribute("AmmoUse") or 1))
+                    local curRes = (ammoType == "Energy") and math.floor((char:GetAttribute("AlienEnergy") or 0) / math.max(1, (stats:GetAttribute("AmmoUse") or 1)))
                       or (ammoType and lp:FindFirstChild("Ammo") and (lp.Ammo:GetAttribute(ammoType) or 0) or 0)
                     if curRes <= 0 then break end
                     task.wait(indivTime)
@@ -486,4 +519,62 @@ task.spawn(function()
                 lastShot = now
                 local barrel = gun:FindFirstChild("Barrel")
                 local origin = barrel and barrel.WorldPosition or (myPos + Vector3.new(0, 1.5, 0))
-                local targetPart = nearestZombie:FindFirstChi
+                local targetPart = nearestZombie:FindFirstChild("Head") or nearestZombie:FindFirstChild("Torso") or nearestZombie.PrimaryPart
+                if targetPart then
+                  local aimPos = targetPart.Position
+                  local pellets = stats:GetAttribute("Pellets") or 1
+                  local pen = (stats:GetAttribute("Penetration") or 0) + (char:GetAttribute("GunPenetration") or 0)
+                  local rng = stats:GetAttribute("BulletRange") or 1000
+                  local hitTable = {}
+                  for p = 1, pellets do
+                    local hitData, rayRes, _, effRes = Bullet.BulletHitscan(origin, aimPos, {
+                      Attacker = char,
+                      Penetration = pen,
+                      Range = rng,
+                    })
+                    hitTable[p] = {
+                      Target = rayRes and rayRes.Position or aimPos,
+                      HitData = hitData,
+                      EffectResults = effRes
+                    }
+                  end
+                  shotCounter = shotCounter + 1
+                  gun:SetAttribute("Ammo", mag - 1)
+                  local shootRemote = gun:FindFirstChild("Shoot")
+                  if shootRemote then
+                    pcall(function() shootRemote:FireServer(origin, hitTable, 0, shotCounter) end)
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      if not usedGun and #nearbyTargets > 0 and now - lastAttack > 0.35 then
+        local melee = getBestMelee()
+        if melee then
+          lastAttack = now
+          if melee.Parent ~= char then hum:EquipTool(melee) end
+          local swing = melee:FindFirstChild("Swing")
+          local hitTargets = melee:FindFirstChild("HitTargets")
+          if swing then pcall(function() swing:FireServer() end) end
+          if hitTargets then pcall(function() hitTargets:FireServer(nearbyTargets) end) end
+        end
+      end
+    end
+
+    task.wait(0.1)
+  end
+end)
+
+print("[EndlessSurvivor] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+]=]
+
+getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
+local fn, err = loadstring(FULL_SOURCE)
+if fn then
+  fn()
+else
+  warn("[EndlessSurvivor] Load error:", err)
+end
