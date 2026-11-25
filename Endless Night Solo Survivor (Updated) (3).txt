@@ -57,12 +57,6 @@ local CLOSE_ZOMBIE_ENGAGE_DIST = 18
 
 local function getChar() return lp.Character end
 
-local function isMediumAmmoType(ammoType)
-  if type(ammoType) ~= "string" then return false end
-  local lower = ammoType:lower()
-  return lower == "medium" or lower:find("medium") ~= nil
-end
-
 -- Detect UI timer freeze or explicit "remaining" HUD text
 local cachedTimerLabel = nil
 local lastTimerText = nil
@@ -314,9 +308,7 @@ local function getBestGun(requireAmmo)
             reserve = lp.Ammo:GetAttribute(ammoType) or 0
           end
           if not requireAmmo or mag > 0 or reserve > 0 then
-            local baseRank = GUN_RANK[t.Name] or 20
-            local mediumBonus = isMediumAmmoType(ammoType) and 200 or 0
-            local sc = baseRank + mediumBonus
+            local sc = GUN_RANK[t.Name] or 20
             if sc > bestScore then bestScore = sc; best = t end
           end
         end
@@ -552,7 +544,7 @@ task.spawn(function()
             shouldTake = true
           elseif (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then
             shouldTake = true
-          elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= (myBestGunScore % 200) then
+          elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then
             shouldTake = true
           elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then
             shouldTake = true
@@ -644,7 +636,7 @@ task.spawn(function()
                 if it == "Food" and hunger < 75 then prio = 140
                 elseif (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then prio = 125
                 elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then prio = 120
-                elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > (myBestGunScore % 200) then prio = 115
+                elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then prio = 115
                 elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then prio = 105
                 elseif it == "Ammo" then prio = 70
                 elseif it == "Resource" then prio = 55
@@ -716,7 +708,7 @@ task.spawn(function()
       stuckTicks = 0
     end
 
-    -- 5. Combat: Shoot with best Gun (preferring Medium ammo) within 50 studs, else Melee
+    -- 5. Combat: Shoot with best available Gun within 50 studs, else Melee
     if not usingMed and nearestZombie then
       local gun = getBestGun(true)
       local usedGun = reloading
