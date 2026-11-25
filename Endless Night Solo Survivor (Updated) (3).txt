@@ -327,19 +327,69 @@ local function getBestGun(requireAmmo)
   return best, bestScore
 end
 
-local function findSupplyCrate(blacklist, now)
+local function isCrateOpenedOrUnavailable(obj)
+  if not obj then return true end
+  if obj:GetAttribute("Opened") == true or obj:GetAttribute("Open") == true or obj:GetAttribute("Claimed") == true then
+    return true
+  end
+  local lower = obj.Name:lower()
+  if lower:find("opened") or lower:find("empty") then
+    return true
+  end
+  return false
+end
+
+local function findSupplyCrate(blacklist, now, myPos)
   local map = workspace:FindFirstChild("Map")
-  local special = map and map:FindFirstChild("Special")
-  if not special then return nil, nil, nil end
-  for _, c in ipairs(special:GetChildren()) do
-    if (not blacklist or not blacklist[c] or blacklist[c] < now) and (c.Name:lower():find("supply") or c.Name:lower():find("crate")) then
-      local prompt = c:FindFirstChildWhichIsA("ProximityPrompt", true)
-      if prompt and prompt.Enabled then
-        return c, prompt, c:GetPivot().Position
+  local containers = {}
+  if map then
+    local cratesFolder = map:FindFirstChild("Crates")
+    if cratesFolder then table.insert(containers, cratesFolder) end
+    local specialFolder = map:FindFirstChild("Special")
+    if specialFolder then table.insert(containers, specialFolder) end
+  end
+
+  local bestCrate, bestPrompt, bestPos, bestDist = nil, nil, nil, math.huge
+  for _, folder in ipairs(containers) do
+    for _, c in ipairs(folder:GetChildren()) do
+      if (not blacklist or not blacklist[c] or blacklist[c] < now) and not isCrateOpenedOrUnavailable(c) then
+        local prompt = c:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if prompt and prompt.Enabled then
+          local okPivot, pivotPos = pcall(function() return c:GetPivot().Position end)
+          if okPivot and typeof(pivotPos) == "Vector3" then
+            local d = myPos and (pivotPos - myPos).Magnitude or 0
+            if d < bestDist then
+              bestDist = d
+              bestCrate = c
+              bestPrompt = prompt
+              bestPos = pivotPos
+            end
+          end
+        end
       end
     end
   end
-  return nil, nil, nil
+
+  return bestCrate, bestPrompt, bestPos
+end
+
+local function triggerInstantPrompt(prompt)
+  if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return end
+  pcall(function()
+    if prompt.HoldDuration and prompt.HoldDuration > 0 then
+      prompt.HoldDuration = 0
+    end
+    prompt.MaxActivationDistance = math.max(prompt.MaxActivationDistance or 10, 20)
+  end)
+  if type(fireproximityprompt) == "function" then
+    pcall(function() fireproximityprompt(prompt) end)
+  else
+    pcall(function()
+      prompt:InputHoldBegin()
+      task.wait(0.02)
+      prompt:InputHoldEnd()
+    end)
+  end
 end
 
 local usingMed = false
@@ -477,8 +527,8 @@ task.spawn(function()
       end
     end
 
-    -- 3. Open Supply Crate even if zombies are near + give up if still not opened within 12s
-    local crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now)
+    -- 3. Open Crate from workspace.Map.Crates instantly (no hold) even if zombies are near + give up after 12s
+    local crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now, myPos)
     if crateModel then
       if activeCrateObj ~= crateModel then
         activeCrateObj = crateModel
@@ -491,16 +541,16 @@ task.spawn(function()
           currentTargetKey = nil
           currentWaypoints = {}
         end
-        crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now)
+        crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now, myPos)
       end
     else
       activeCrateObj = nil
       activeCrateStart = 0
     end
 
-    if crateModel and cratePrompt and cratePos and (cratePos - myPos).Magnitude <= 14 and now - lastCrateFire > 0.35 then
+    if crateModel and cratePrompt and cratePos and (cratePos - myPos).Magnitude <= 14 and now - lastCrateFire > 0.25 then
       lastCrateFire = now
-      pcall(function() fireproximityprompt(cratePrompt) end)
+      triggerInstantPrompt(cratePrompt)
     end
 
     local hunger = char:GetAttribute("Hunger") or 100
