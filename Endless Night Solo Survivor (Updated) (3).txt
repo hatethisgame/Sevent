@@ -64,6 +64,84 @@ local function isMediumAmmoType(ammoType)
   return lower == "medium" or lower:find("medium") ~= nil
 end
 
+-- Detect UI timer freeze or explicit "remaining" HUD text
+local cachedTimerLabel = nil
+local lastTimerText = nil
+local lastTimerChangeAt = os.clock()
+local lastTimerScanAt = 0
+
+local function findTimerLabel(playerGui)
+  if cachedTimerLabel and cachedTimerLabel.Parent and cachedTimerLabel.Visible then
+    local txt = cachedTimerLabel.Text or ""
+    if txt:match("%d+:%d%d") or txt:lower():find("remaining") then
+      return cachedTimerLabel
+    end
+  end
+  cachedTimerLabel = nil
+
+  local bestLabel = nil
+  local bestScore = -1
+  for _, desc in ipairs(playerGui:GetDescendants()) do
+    if desc:IsA("TextLabel") and desc.Visible then
+      local txt = desc.Text or ""
+      if #txt > 0 and #txt <= 64 then
+        local lower = txt:lower()
+        local hasClock = txt:match("%d+:%d%d") ~= nil
+        local hasRemaining = lower:find("remaining") ~= nil
+        if hasClock or hasRemaining then
+          local score = (hasClock and 10 or 0) + (hasRemaining and 8 or 0)
+          local nameLower = desc.Name:lower()
+          if nameLower:find("time") or nameLower:find("clock") or nameLower:find("wave") or nameLower:find("timer") then
+            score = score + 5
+          end
+          if score > bestScore then
+            bestScore = score
+            bestLabel = desc
+          end
+        end
+      end
+    end
+  end
+  cachedTimerLabel = bestLabel
+  return bestLabel
+end
+
+local function isRemainingZombiesEventActive(now)
+  local playerGui = lp:FindFirstChildOfClass("PlayerGui")
+  if not playerGui then return false end
+
+  if now - lastTimerScanAt >= 0.4 or not cachedTimerLabel or not cachedTimerLabel.Parent then
+    lastTimerScanAt = now
+    findTimerLabel(playerGui)
+  end
+
+  if not cachedTimerLabel then
+    return false
+  end
+
+  local txt = tostring(cachedTimerLabel.Text or "")
+  local lower = txt:lower()
+
+  if lower:find("remaining") then
+    return true
+  end
+
+  local clockStr = txt:match("(%d+:%d%d)")
+  if clockStr then
+    if lastTimerText ~= clockStr then
+      lastTimerText = clockStr
+      lastTimerChangeAt = now
+      return false
+    end
+    -- If UI timer hasn't changed for > 1.35s, the clock is frozen for the Remaining Zombies wave
+    if (now - lastTimerChangeAt) >= 1.35 then
+      return true
+    end
+  end
+
+  return false
+end
+
 local function buildWorldFilter(char)
   local params = RaycastParams.new()
   params.FilterType = Enum.RaycastFilterType.Exclude
@@ -399,7 +477,7 @@ task.spawn(function()
       end
     end
 
-    -- 3. Open Supply Crate even if zombies are near + give up if still not opened within 10-15s
+    -- 3. Open Supply Crate even if zombies are near + give up if still not opened within 12s
     local crateModel, cratePrompt, cratePos = findSupplyCrate(itemBlacklist, now)
     if crateModel then
       if activeCrateObj ~= crateModel then
@@ -459,14 +537,13 @@ task.spawn(function()
     end
 
     -- 4. Movement:
-    -- Priority:
-    --   a) Open nearby crate if within <= 18 studs (even when zombies are present)
-    --   b) When remaining zombies are present and character is in a cramped/indoor space, move outside to open space first
-    --   c) Engage/clear remaining zombies in open space
-    --   d) Pathfind to crate / best loot
+    -- Only kite / keep distance & exit cramped buildings during the Remaining Zombies event (when UI timer stops).
+    -- During normal time (timer running), ignore zombie spacing and freely loot / open crates while fighting.
+    local isRemainingEvent = isRemainingZombiesEventActive(now)
+
     local crampedNow = isCrampedSpace(myPos, char)
     local shouldExitToOpenSpace = false
-    if nearestZombie and nearestDist > CLOSE_ZOMBIE_ENGAGE_DIST then
+    if isRemainingEvent and nearestZombie and nearestDist > CLOSE_ZOMBIE_ENGAGE_DIST then
       if crampedNow then
         if exitingBuildingSince == 0 then
           exitingBuildingSince = now
@@ -499,7 +576,7 @@ task.spawn(function()
         local flatAway = Vector3.new(awayZombie.X, 0, awayZombie.Z)
         hum:MoveTo(myPos + (flatAway.Magnitude > 0.1 and flatAway.Unit or Vector3.new(1, 0, 0)) * 22)
       end
-    elseif nearestZombie and nearestZombiePos then
+    elseif isRemainingEvent and nearestZombie and nearestZombiePos then
       if nearestDist <= 14 then
         local centerBias = Vector3.new(-myPos.X, 0, -myPos.Z)
         if centerBias.Magnitude > 250 then centerBias = centerBias.Unit * 0.7 else centerBias = Vector3.zero end
