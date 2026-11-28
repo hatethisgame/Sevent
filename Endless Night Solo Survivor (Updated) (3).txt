@@ -53,8 +53,8 @@ local ARMOR_RANK = {
 }
 
 local SHOOT_RANGE = 50
+local KITE_SAFE_DIST = 60
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
-local CLOSE_ZOMBIE_ENGAGE_DIST = 18
 local STUCK_DETOUR_SECONDS = 3.0
 
 local function getChar() return lp.Character end
@@ -482,34 +482,6 @@ local function triggerInstantPrompt(prompt)
   end
 end
 
-local function triggerInstantMed(hum, med)
-  if not hum or not med then return end
-  pcall(function()
-    if med.Parent ~= hum.Parent then
-      hum:EquipTool(med)
-    end
-    local useEvt = med:FindFirstChild("Use")
-    if useEvt and useEvt:IsA("RemoteEvent") then
-      useEvt:FireServer()
-    elseif useEvt and useEvt:IsA("RemoteFunction") then
-      useEvt:InvokeServer()
-    end
-    local beginUse = med:FindFirstChild("BeginUse")
-    local endUse = med:FindFirstChild("EndUse")
-    if beginUse and beginUse:IsA("RemoteEvent") then
-      beginUse:FireServer()
-    end
-    if endUse and endUse:IsA("RemoteEvent") then
-      endUse:FireServer(true)
-    elseif endUse and endUse:IsA("RemoteFunction") then
-      endUse:InvokeServer(true)
-    end
-    if type(med.Activate) == "function" then
-      med:Activate()
-    end
-  end)
-end
-
 local usingMed = false
 local reloading = false
 local queuedRetry = false
@@ -518,7 +490,6 @@ local lastShot = 0
 local shotCounter = 0
 local lastPickup = 0
 local lastCrateFire = 0
-local lastMedClick = 0
 local lastVote = 0
 local itemBlacklist = {}
 local exitingBuildingSince = 0
@@ -597,18 +568,34 @@ task.spawn(function()
 
     applyWalkSpeed(hum)
 
-    -- 1. Instant Click Heal (Bandage / Medkit without hold wait)
-    if hum.Health < 65 and not char:GetAttribute("Downed") and (now - lastMedClick) >= 0.45 then
+    -- 1. Emergency Heal (standard BeginUse -> wait UseTime -> EndUse flow)
+    if not usingMed and hum.Health < 65 and not char:GetAttribute("Downed") then
       local med = findTool("Medkit") or findTool("Bandage")
       if med then
-        lastMedClick = now
         usingMed = true
-        triggerInstantMed(hum, med)
-        usingMed = false
+        task.spawn(function()
+          pcall(function()
+            hum:EquipTool(med)
+            task.wait(0.05)
+            local beginUse = med:FindFirstChild("BeginUse")
+            local endUse = med:FindFirstChild("EndUse")
+            local stats = med:FindFirstChild("Stats")
+            local useTime = (stats and stats:GetAttribute("UseTime")) or 3
+            if beginUse and endUse then
+              beginUse:FireServer()
+              task.wait(useTime + 0.1)
+              if isAlive() then endUse:FireServer(true) end
+            end
+          end)
+          usingMed = false
+        end)
       end
     end
 
     -- 2. Scan zombies
+    local isRemainingEvent = isRemainingZombiesEventActive(now)
+    local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 32
+
     local myPos = hrp.Position
     local repulse = Vector3.zero
     local nearestZombie, nearestZombiePos, nearestDist = nil, nil, 999
@@ -627,7 +614,7 @@ task.spawn(function()
             nearestZombiePos = zPos
           end
           if d < 12 then table.insert(nearbyTargets, m) end
-          if d < 32 and d > 0.1 then
+          if d < spacingRadius and d > 0.1 then
             local weight = 1 / (d * d)
             if m.Name == "Runner" or m.Name == "Spitter" or m.Name == "Bloater" or m.Name == "Leaper" then
               weight = weight * 2.2
@@ -679,11 +666,10 @@ task.spawn(function()
     end
 
     -- 4. Movement & 3-Second Wall-Stuck Detour System:
-    local isRemainingEvent = isRemainingZombiesEventActive(now)
-
+    -- Keep 60-stud spacing & exit cramped buildings ONLY during Remaining Zombies event.
     local crampedNow = isCrampedSpace(myPos, char)
     local shouldExitToOpenSpace = false
-    if isRemainingEvent and nearestZombie and nearestDist > CLOSE_ZOMBIE_ENGAGE_DIST then
+    if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       if crampedNow then
         if exitingBuildingSince == 0 then
           exitingBuildingSince = now
@@ -714,7 +700,7 @@ task.spawn(function()
         goalPos = myPos + (flatAway.Magnitude > 0.1 and flatAway.Unit or Vector3.new(1, 0, 0)) * 22
       end
     elseif isRemainingEvent and nearestZombie and nearestZombiePos then
-      if nearestDist <= 14 then
+      if nearestDist <= KITE_SAFE_DIST then
         local centerBias = Vector3.new(-myPos.X, 0, -myPos.Z)
         if centerBias.Magnitude > 250 then centerBias = centerBias.Unit * 0.7 else centerBias = Vector3.zero end
         local moveDir = repulse + centerBias
@@ -722,7 +708,7 @@ task.spawn(function()
           local angle = now * 0.7
           moveDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
         end
-        goalPos = myPos + moveDir.Unit * 16
+        goalPos = myPos + moveDir.Unit * 20
       else
         local toZombie = nearestZombiePos - myPos
         local flatToZombie = Vector3.new(toZombie.X, 0, toZombie.Z)
