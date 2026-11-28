@@ -56,6 +56,7 @@ local SHOOT_RANGE = 50
 local KITE_SAFE_DIST = 20
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local STUCK_DETOUR_SECONDS = 1.5
+local STUCK_CHANGE_TARGET_SECONDS = 10.0
 
 local function getChar() return lp.Character end
 
@@ -556,13 +557,14 @@ local lastPathTime = 0
 local lastTargetDist = 999
 local lastProgressTime = os.clock()
 
--- Wall-collision & "tap-to-move" detour state (triggers after 1.5 seconds stuck/against wall)
+-- Wall-collision & "tap-to-move" detour state:
+-- 1.5s wall collision -> try tap-to-move detour; >10s stuck on same target -> switch target
 local stuckSince = 0
+local targetStuckStart = 0
 local lastAnchorPos = nil
 local detourQueue = {}
 local detourStepUntil = 0
 local detourSign = 1
-local detourCountForTarget = 0
 
 task.spawn(function()
   while isAlive() do
@@ -736,8 +738,7 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement & 1.5-Second Wall-Stuck "Tap-to-Move" Detour System:
-    -- Keep 20-stud spacing & exit cramped buildings ONLY during Remaining Zombies event.
+    -- 4. Movement & 1.5-Second Wall-Stuck "Tap-to-Move" Detour + 10s Target Switch:
     local crampedNow = isCrampedSpace(myPos, char)
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
@@ -838,7 +839,19 @@ task.spawn(function()
       end
     end
 
-    -- Detect if stuck / colliding with a wall for > 1.5s and trigger tap-to-move detour along wall toward doorway
+    if goalObj ~= currentTargetKey then
+      currentTargetKey = goalObj
+      lastTargetDist = goalPos and (goalPos - myPos).Magnitude or 999
+      lastProgressTime = now
+      lastPathTime = 0
+      targetStuckStart = 0
+      stuckSince = 0
+      detourQueue = {}
+    end
+
+    -- Detect if stuck / colliding with a wall:
+    -- > 1.5s: trigger tap-to-move detour along wall toward doorway
+    -- > 10.0s: give up on current target and switch to a different target
     if usingMed then
       stuckSince = 0
       lastAnchorPos = myPos
@@ -851,9 +864,24 @@ task.spawn(function()
       if movedFromAnchor >= 2.8 and flatVel >= 4.5 and not hitWall then
         lastAnchorPos = myPos
         stuckSince = 0
+        targetStuckStart = 0
       else
         if stuckSince == 0 then
           stuckSince = now
+        end
+        if targetStuckStart == 0 then
+          targetStuckStart = now
+        end
+
+        if goalObj and (now - targetStuckStart) >= STUCK_CHANGE_TARGET_SECONDS then
+          itemBlacklist[goalObj] = now + 25
+          currentTargetKey = nil
+          currentWaypoints = {}
+          detourQueue = {}
+          stuckSince = 0
+          targetStuckStart = 0
+          lastAnchorPos = myPos
+          goalObj = nil
         elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
           hum.Jump = true
           detourSign = -detourSign
@@ -863,15 +891,6 @@ task.spawn(function()
           lastAnchorPos = myPos
           currentWaypoints = {}
           lastPathTime = 0
-          detourCountForTarget = detourCountForTarget + 1
-
-          -- If still unreachable after 4 tap-to-move wall detours on the same target, temporarily blacklist it
-          if goalObj and detourCountForTarget >= 4 then
-            itemBlacklist[goalObj] = now + 20
-            currentTargetKey = nil
-            detourQueue = {}
-            detourCountForTarget = 0
-          end
         end
       end
     end
@@ -895,25 +914,18 @@ task.spawn(function()
     if #detourQueue == 0 then
       if goalObj then
         local dToTarget = (goalPos - myPos).Magnitude
-        if goalObj ~= currentTargetKey then
-          currentTargetKey = goalObj
+        if dToTarget < lastTargetDist - 1.5 then
           lastTargetDist = dToTarget
           lastProgressTime = now
-          lastPathTime = 0
-          detourCountForTarget = 0
-        else
-          if dToTarget < lastTargetDist - 1.5 then
-            lastTargetDist = dToTarget
-            lastProgressTime = now
-          elseif now - lastProgressTime > 8.5 then
-            itemBlacklist[goalObj] = now + 25
-            currentTargetKey = nil
-            currentWaypoints = {}
-            detourCountForTarget = 0
-          end
+          targetStuckStart = 0
+        elseif now - lastProgressTime >= STUCK_CHANGE_TARGET_SECONDS then
+          itemBlacklist[goalObj] = now + 25
+          currentTargetKey = nil
+          currentWaypoints = {}
+          targetStuckStart = 0
         end
 
-        if now - lastPathTime > 1.0 or #currentWaypoints == 0 then
+        if currentTargetKey and (now - lastPathTime > 1.0 or #currentWaypoints == 0) then
           lastPathTime = now
           local path = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
           local ok = pcall(function() path:ComputeAsync(myPos, goalPos) end)
@@ -922,13 +934,9 @@ task.spawn(function()
             currentWpIdx = 2
           else
             currentWaypoints = {}
-            -- Pathfinding couldn't find an indoor route yet: tap-to-move around the exterior wall to find the door
-            if detourCountForTarget < 3 then
-              detourSign = -detourSign
-              detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign)
-              detourStepUntil = now + 1.35
-              detourCountForTarget = detourCountForTarget + 1
-            end
+            detourSign = -detourSign
+            detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign)
+            detourStepUntil = now + 1.35
           end
         end
 
