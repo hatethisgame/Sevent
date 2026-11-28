@@ -54,6 +54,7 @@ local ARMOR_RANK = {
 local SHOOT_RANGE = 50
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local CLOSE_ZOMBIE_ENGAGE_DIST = 18
+local STUCK_DETOUR_SECONDS = 3.0
 
 local function getChar() return lp.Character end
 
@@ -147,6 +148,59 @@ local function buildWorldFilter(char)
   params.FilterDescendantsInstances = exclude
   params.IgnoreWater = true
   return params
+end
+
+local function isHittingWallAhead(myPos, lookDir, char)
+  local flatDir = Vector3.new(lookDir.X, 0, lookDir.Z)
+  if flatDir.Magnitude < 0.05 then return false end
+  local params = buildWorldFilter(char)
+  local origin = myPos + Vector3.new(0, 1.5, 0)
+  local hit = workspace:Raycast(origin, flatDir.Unit * 3.8, params)
+  return hit ~= nil
+end
+
+local function findDetourPoint(myPos, destPos, char, preferSign)
+  local params = buildWorldFilter(char)
+  local origin = myPos + Vector3.new(0, 2, 0)
+  local toDest = Vector3.new(destPos.X - myPos.X, 0, destPos.Z - myPos.Z)
+  local baseDir = toDest.Magnitude > 0.1 and toDest.Unit or Vector3.new(1, 0, 0)
+
+  local sideOrder = preferSign >= 0 and { 1, -1 } or { -1, 1 }
+  local anglesDeg = { 65, 95, 125 }
+  local stepDist = 14
+
+  local bestPoint = nil
+  local bestScore = -9999
+
+  for _, sign in ipairs(sideOrder) do
+    for _, deg in ipairs(anglesDeg) do
+      local rad = math.rad(deg * sign)
+      local cosA, sinA = math.cos(rad), math.sin(rad)
+      local dir = Vector3.new(
+        baseDir.X * cosA - baseDir.Z * sinA,
+        0,
+        baseDir.X * sinA + baseDir.Z * cosA
+      )
+      local res = workspace:Raycast(origin, dir * stepDist, params)
+      local clearDist = res and (res.Position - origin).Magnitude or stepDist
+      if clearDist >= 6.5 then
+        local candidate = myPos + dir * math.min(stepDist, clearDist - 2.5)
+        local distAfter = (Vector3.new(destPos.X - candidate.X, 0, destPos.Z - candidate.Z)).Magnitude
+        local score = (clearDist * 2.0) - (distAfter * 0.25) + (sign == preferSign and 3 or 0)
+        if score > bestScore then
+          bestScore = score
+          bestPoint = candidate
+        end
+      end
+    end
+  end
+
+  if not bestPoint then
+    local fallbackDir = Vector3.new(-baseDir.Z * preferSign, 0, baseDir.X * preferSign)
+    bestPoint = myPos + fallbackDir * 12
+  end
+
+  return bestPoint
 end
 
 local function measureOpennessAt(pos, char)
@@ -392,7 +446,6 @@ local shotCounter = 0
 local lastPickup = 0
 local lastCrateFire = 0
 local lastVote = 0
-local stuckTicks = 0
 local itemBlacklist = {}
 local exitingBuildingSince = 0
 local outdoorTargetSpot = nil
@@ -402,6 +455,14 @@ local currentWpIdx = 1
 local lastPathTime = 0
 local lastTargetDist = 999
 local lastProgressTime = os.clock()
+
+-- Wall-collision & detour state (triggers after 3 seconds stuck/against wall)
+local stuckSince = 0
+local lastAnchorPos = nil
+local detourPoint = nil
+local detourUntil = 0
+local detourSign = 1
+local detourCountForTarget = 0
 
 task.spawn(function()
   while isAlive() do
@@ -556,9 +617,7 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement:
-    -- Only kite / keep distance & exit cramped buildings during the Remaining Zombies event (when UI timer stops).
-    -- During normal time (timer running), balance looting and opening crates naturally by score & distance.
+    -- 4. Movement & 3-Second Wall-Stuck Detour System:
     local isRemainingEvent = isRemainingZombiesEventActive(now)
 
     local crampedNow = isCrampedSpace(myPos, char)
@@ -580,16 +639,18 @@ task.spawn(function()
       outdoorTargetSpot = nil
     end
 
+    -- Determine desired destination (goalPos) for current mode
+    local goalObj, goalPos = nil, nil
     if shouldExitToOpenSpace then
       if not outdoorTargetSpot or (outdoorTargetSpot - myPos).Magnitude < 4 or isCrampedSpace(outdoorTargetSpot, char) then
         outdoorTargetSpot = findOpenOutdoorSpot(myPos, char)
       end
       if outdoorTargetSpot then
-        hum:MoveTo(outdoorTargetSpot)
+        goalPos = outdoorTargetSpot
       else
         local awayZombie = nearestZombiePos and (myPos - nearestZombiePos) or Vector3.new(1, 0, 0)
         local flatAway = Vector3.new(awayZombie.X, 0, awayZombie.Z)
-        hum:MoveTo(myPos + (flatAway.Magnitude > 0.1 and flatAway.Unit or Vector3.new(1, 0, 0)) * 22)
+        goalPos = myPos + (flatAway.Magnitude > 0.1 and flatAway.Unit or Vector3.new(1, 0, 0)) * 22
       end
     elseif isRemainingEvent and nearestZombie and nearestZombiePos then
       if nearestDist <= 14 then
@@ -600,24 +661,22 @@ task.spawn(function()
           local angle = now * 0.7
           moveDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
         end
-        hum:MoveTo(myPos + moveDir.Unit * 16)
+        goalPos = myPos + moveDir.Unit * 16
       else
         local toZombie = nearestZombiePos - myPos
         local flatToZombie = Vector3.new(toZombie.X, 0, toZombie.Z)
         if flatToZombie.Magnitude > 0.1 then
-          hum:MoveTo(myPos + flatToZombie.Unit * math.min(flatToZombie.Magnitude, 24))
+          goalPos = myPos + flatToZombie.Unit * math.min(flatToZombie.Magnitude, 24)
         end
       end
     else
-      local targetObj, targetPos, bestScore = nil, nil, -1
-
-      -- Score nearby crates alongside loot so the bot doesn't tunnel-vision on crates alone
+      local bestScore = -1
       if crateModel and cratePos and crateDist < 500 and math.abs(cratePos.Y - myPos.Y) < 16 then
         local crateScore = 75 - crateDist * 0.25
         if crateScore > bestScore then
           bestScore = crateScore
-          targetObj = crateModel
-          targetPos = cratePos
+          goalObj = crateModel
+          goalPos = cratePos
         end
       end
 
@@ -645,8 +704,8 @@ task.spawn(function()
                   local score = prio - d * 0.25
                   if score > bestScore then
                     bestScore = score
-                    targetObj = item
-                    targetPos = p
+                    goalObj = item
+                    goalPos = p
                   end
                 end
               end
@@ -655,28 +714,78 @@ task.spawn(function()
         end
       end
 
-      if targetObj and targetPos then
-        local dToTarget = (targetPos - myPos).Magnitude
-        if targetObj ~= currentTargetKey then
-          currentTargetKey = targetObj
+      if not goalPos then
+        local angle = now * 0.5
+        goalPos = myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20
+      end
+    end
+
+    -- Detect if stuck / colliding with a wall for > 3 seconds and reroute around obstacle toward same goal
+    if usingMed then
+      stuckSince = 0
+      lastAnchorPos = myPos
+    else
+      if not lastAnchorPos then lastAnchorPos = myPos end
+      local movedFromAnchor = (Vector3.new(myPos.X - lastAnchorPos.X, 0, myPos.Z - lastAnchorPos.Z)).Magnitude
+      local flatVel = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
+      local hitWall = isHittingWallAhead(myPos, hrp.CFrame.LookVector, char)
+
+      if movedFromAnchor >= 3.5 and flatVel >= 4.0 and not hitWall then
+        lastAnchorPos = myPos
+        stuckSince = 0
+      else
+        if stuckSince == 0 then
+          stuckSince = now
+        elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
+          hum.Jump = true
+          detourSign = -detourSign
+          detourPoint = findDetourPoint(myPos, goalPos, char, detourSign)
+          detourUntil = now + 1.65
+          stuckSince = 0
+          lastAnchorPos = myPos
+          currentWaypoints = {}
+          lastPathTime = 0
+          detourCountForTarget = detourCountForTarget + 1
+
+          -- If still stuck after 2 detour attempts on the same target object, temporarily blacklist it
+          if goalObj and detourCountForTarget >= 3 then
+            itemBlacklist[goalObj] = now + 20
+            currentTargetKey = nil
+            detourCountForTarget = 0
+          end
+        end
+      end
+    end
+
+    -- Execute active detour around wall first, then resume pathing to original goal
+    if detourPoint and now < detourUntil and (Vector3.new(detourPoint.X - myPos.X, 0, detourPoint.Z - myPos.Z)).Magnitude > 3.5 then
+      hum:MoveTo(detourPoint)
+    else
+      detourPoint = nil
+      if goalObj then
+        local dToTarget = (goalPos - myPos).Magnitude
+        if goalObj ~= currentTargetKey then
+          currentTargetKey = goalObj
           lastTargetDist = dToTarget
           lastProgressTime = now
           lastPathTime = 0
+          detourCountForTarget = 0
         else
           if dToTarget < lastTargetDist - 1.5 then
             lastTargetDist = dToTarget
             lastProgressTime = now
-          elseif now - lastProgressTime > 4.5 then
-            itemBlacklist[targetObj] = now + 25
+          elseif now - lastProgressTime > 7.5 then
+            itemBlacklist[goalObj] = now + 25
             currentTargetKey = nil
             currentWaypoints = {}
+            detourCountForTarget = 0
           end
         end
 
         if now - lastPathTime > 1.2 or #currentWaypoints == 0 then
           lastPathTime = now
           local path = PathfindingService:CreatePath({AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true})
-          local ok = pcall(function() path:ComputeAsync(myPos, targetPos) end)
+          local ok = pcall(function() path:ComputeAsync(myPos, goalPos) end)
           if ok and path.Status == Enum.PathStatus.Success then
             currentWaypoints = path:GetWaypoints()
             currentWpIdx = 2
@@ -693,19 +802,12 @@ task.spawn(function()
             currentWpIdx = currentWpIdx + 1
           end
         else
-          hum:MoveTo(targetPos)
+          hum:MoveTo(goalPos)
         end
       else
-        local angle = now * 0.5
-        hum:MoveTo(myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20)
+        currentTargetKey = nil
+        hum:MoveTo(goalPos)
       end
-    end
-
-    if hrp.AssemblyLinearVelocity.Magnitude < 2.5 then
-      stuckTicks = stuckTicks + 1
-      if stuckTicks >= 4 then hum.Jump = true; stuckTicks = 0 end
-    else
-      stuckTicks = 0
     end
 
     -- 5. Combat: Shoot with best available Gun within 50 studs, else Melee
