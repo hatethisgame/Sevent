@@ -56,21 +56,66 @@ local SHOOT_RANGE = 50
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local CLOSE_ZOMBIE_ENGAGE_DIST = 18
 local STUCK_DETOUR_SECONDS = 3.0
-local TARGET_WALK_SPEED = 32
 
 local function getChar() return lp.Character end
 
--- Continuous WalkSpeed = 32 loop
-task.spawn(function()
-  while isAlive() do
-    local c = getChar()
-    local h = c and c:FindFirstChildOfClass("Humanoid")
-    if h and h.Health > 0 and h.WalkSpeed ~= TARGET_WALK_SPEED then
-      h.WalkSpeed = TARGET_WALK_SPEED
+-- Infinite Yield style loopws / loopwalkspeed (active immediately on run, speed = 32)
+local walkSpeedValue = 32
+local loopWalkSpeedActive = true
+local loopWsSteppedConn = nil
+local loopWsPropConn = nil
+local boundHumanoid = nil
+
+local function applyWalkSpeed(hum)
+  if loopWalkSpeedActive and hum and hum.Parent and hum.Health > 0 then
+    if hum.WalkSpeed ~= walkSpeedValue then
+      hum.WalkSpeed = walkSpeedValue
     end
-    RunService.Heartbeat:Wait()
   end
-end)
+end
+
+local function bindWalkSpeedHumanoid(char)
+  if loopWsPropConn then
+    loopWsPropConn:Disconnect()
+    loopWsPropConn = nil
+  end
+  boundHumanoid = char and char:FindFirstChildOfClass("Humanoid")
+  if boundHumanoid then
+    applyWalkSpeed(boundHumanoid)
+    loopWsPropConn = boundHumanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+      if isAlive() and loopWalkSpeedActive then
+        applyWalkSpeed(boundHumanoid)
+      end
+    end)
+  end
+end
+
+local function startLoopWalkSpeed(speed)
+  if type(speed) == "number" and speed > 0 then
+    walkSpeedValue = speed
+  end
+  loopWalkSpeedActive = true
+  bindWalkSpeedHumanoid(getChar())
+  if not loopWsSteppedConn then
+    loopWsSteppedConn = RunService.Stepped:Connect(function()
+      if not isAlive() then
+        if loopWsSteppedConn then loopWsSteppedConn:Disconnect(); loopWsSteppedConn = nil end
+        if loopWsPropConn then loopWsPropConn:Disconnect(); loopWsPropConn = nil end
+        return
+      end
+      if not loopWalkSpeedActive then return end
+      local c = getChar()
+      local h = c and c:FindFirstChildOfClass("Humanoid")
+      if h ~= boundHumanoid then
+        bindWalkSpeedHumanoid(c)
+      elseif h then
+        applyWalkSpeed(h)
+      end
+    end)
+  end
+end
+
+startLoopWalkSpeed(32)
 
 -- Detect UI timer freeze or explicit "remaining" HUD text
 local cachedTimerLabel = nil
@@ -309,24 +354,6 @@ local function findHealingDrone()
     end
   end
   return nil
-end
-
-local function setSprint(char, on)
-  if not char then return end
-  local hum = char:FindFirstChildOfClass("Humanoid")
-  if hum and hum.WalkSpeed ~= TARGET_WALK_SPEED then
-    hum.WalkSpeed = TARGET_WALK_SPEED
-  end
-  local hunger = char:GetAttribute("Hunger") or 0
-  if on and hunger <= 2 then on = false end
-  if char:GetAttribute("SprintingClient") ~= on then
-    char:SetAttribute("SprintingClient", on)
-  end
-  local wsClient = char:FindFirstChild("WalkSpeedClient")
-  local sprintRemote = wsClient and wsClient:FindFirstChild("Sprint")
-  if sprintRemote then
-    pcall(function() sprintRemote:FireServer(on) end)
-  end
 end
 
 local function isZombie(m)
@@ -568,8 +595,7 @@ task.spawn(function()
       continue
     end
 
-    hum.WalkSpeed = TARGET_WALK_SPEED
-    setSprint(char, not usingMed)
+    applyWalkSpeed(hum)
 
     -- 1. Instant Click Heal (Bandage / Medkit without hold wait)
     if hum.Health < 65 and not char:GetAttribute("Downed") and (now - lastMedClick) >= 0.45 then
