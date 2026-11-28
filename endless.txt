@@ -53,7 +53,7 @@ local ARMOR_RANK = {
 }
 
 local SHOOT_RANGE = 50
-local KITE_SAFE_DIST = 35
+local KITE_SAFE_DIST = 20
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local STUCK_DETOUR_SECONDS = 3.0
 
@@ -688,7 +688,7 @@ task.spawn(function()
     end
 
     -- 4. Movement & 3-Second Wall-Stuck Detour System:
-    -- Keep 35-stud spacing & exit cramped buildings ONLY during Remaining Zombies event.
+    -- Keep 20-stud spacing & exit cramped buildings ONLY during Remaining Zombies event.
     local crampedNow = isCrampedSpace(myPos, char)
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
