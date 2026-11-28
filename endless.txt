@@ -57,6 +57,7 @@ local KITE_SAFE_DIST = 20
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local STUCK_DETOUR_SECONDS = 1.5
 local STUCK_CHANGE_TARGET_SECONDS = 10.0
+local BLACKLIST_DURATION_SECONDS = 300 -- 5 minutes
 local BORDER_AVOID_RADIUS = 16
 
 local function getChar() return lp.Character end
@@ -989,7 +990,7 @@ task.spawn(function()
         end
 
         if goalObj and (now - targetStuckStart) >= STUCK_CHANGE_TARGET_SECONDS then
-          itemBlacklist[goalObj] = now + 25
+          itemBlacklist[goalObj] = now + BLACKLIST_DURATION_SECONDS
           currentTargetKey = nil
           currentWaypoints = {}
           detourQueue = {}
@@ -1035,7 +1036,7 @@ task.spawn(function()
           lastProgressTime = now
           targetStuckStart = 0
         elseif now - lastProgressTime >= STUCK_CHANGE_TARGET_SECONDS then
-          itemBlacklist[goalObj] = now + 25
+          itemBlacklist[goalObj] = now + BLACKLIST_DURATION_SECONDS
           currentTargetKey = nil
           currentWaypoints = {}
           targetStuckStart = 0
