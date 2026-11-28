@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://raw.githubusercontent.com/hatethisgame/Sevent/refs/heads/main/endless.txt?token=GHSAT0AAAAAAER5DWY3ZDXYTPVZ6MBZRYOA2YKNAGA"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/hatethisgame/Sevent/refs/heads/main/endless.txt?token=GHSAT0AAAAAAER5DWY3V27LH2RZUEOQE3LU2YKNHIQ"))()
