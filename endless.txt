@@ -686,10 +686,9 @@ task.spawn(function()
   while isAlive() do
     local now = os.clock()
 
-    -- 0. Death / Revive / Auto-Retry (Solo):
-    -- Step 1: Check Healing Drone cooldown
-    -- Step 2: If no drone OR cooldown > 60s -> press Play Again immediately;
-    --         If drone exists AND cooldown <= 60s (or 0 / not on cooldown) -> wait until revived.
+    -- 0. Death / Healing Drone Cooldown / Auto-Retry (Solo):
+    -- If cooldown > 60s (or no Healing Drone / GameOver): press Play Again immediately.
+    -- If cooldown <= 60s (including 0 / not on cooldown): wait until revived.
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
     local isGameOver = workspace:GetAttribute("GameOver") == true
@@ -702,12 +701,12 @@ task.spawn(function()
       local droneCooldown = getHealingDroneCooldown(healingDrone)
 
       if healingDrone and not isGameOver and (droneCooldown == nil or droneCooldown <= 60) then
-        -- Wait until Healing Drone revives the character
+        -- Cooldown <= 60s (or not on cooldown): wait until revived
         task.wait(0.15)
         continue
       end
 
-      -- No Healing Drone, GameOver is active, or cooldown > 60s -> immediately press Play Again
+      -- Cooldown > 60s, no Healing Drone, or GameOver: press Play Again immediately
       if not queuedRetry and type(queue_on_teleport) == "function" then
         queuedRetry = true
         pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
