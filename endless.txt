@@ -505,6 +505,23 @@ local function findHealingDrone()
   return nil
 end
 
+local function getHealingDroneCooldown(drone)
+  if not drone then return nil end
+  for _, attrName in ipairs({ "SelfReviveCD", "ReviveCD", "ReviveCooldown", "Cooldown", "CD" }) do
+    local val = drone:GetAttribute(attrName)
+    if type(val) == "number" then
+      return val
+    end
+  end
+  for _, childName in ipairs({ "SelfReviveCD", "ReviveCD", "ReviveCooldown", "Cooldown", "CD" }) do
+    local child = drone:FindFirstChild(childName)
+    if child and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+      return child.Value
+    end
+  end
+  return 0
+end
+
 local function isZombie(m)
   if not m:IsA("Model") or m == lp.Character then return false end
   if m:HasTag("Player") or m:GetAttribute("Player") or m:GetAttribute("Ally") then return false end
@@ -669,45 +686,35 @@ task.spawn(function()
   while isAlive() do
     local now = os.clock()
 
-    -- 0. Auto-Retry on Death / GameOver (Solo)
+    -- 0. Death / Revive / Auto-Retry (Solo):
+    -- Step 1: Check Healing Drone cooldown
+    -- Step 2: If no drone OR cooldown > 60s -> press Play Again immediately;
+    --         If drone exists AND cooldown <= 60s (or 0 / not on cooldown) -> wait until revived.
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
     local isGameOver = workspace:GetAttribute("GameOver") == true
     local isReallyDead = isGameOver or (char0 and char0:GetAttribute("Dead") == true) or (hum0 and hum0.Health <= 0)
 
     if not isReallyDead then
-      getgenv().__LAST_DRONE_REVIVE_TIME = 0
       queuedRetry = false
     else
       local healingDrone = findHealingDrone()
-      local selfReviveCD = healingDrone and (healingDrone:GetAttribute("SelfReviveCD") or 0) or 0
-      local lastReviveTime = getgenv().__LAST_DRONE_REVIVE_TIME or 0
-      local isRevivingNow = healingDrone and not isGameOver and lastReviveTime > 0 and (now - lastReviveTime) < 4.5
+      local droneCooldown = getHealingDroneCooldown(healingDrone)
 
-      if healingDrone and not isGameOver and selfReviveCD <= 0 then
-        if lastReviveTime == 0 then
-          getgenv().__LAST_DRONE_REVIVE_TIME = now
-        end
+      if healingDrone and not isGameOver and (droneCooldown == nil or droneCooldown <= 60) then
+        -- Wait until Healing Drone revives the character
         task.wait(0.15)
         continue
       end
 
-      if isRevivingNow then
-        task.wait(0.15)
-        continue
+      -- No Healing Drone, GameOver is active, or cooldown > 60s -> immediately press Play Again
+      if not queuedRetry and type(queue_on_teleport) == "function" then
+        queuedRetry = true
+        pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
       end
-
-      local shouldPlayAgain = (not healingDrone) or isGameOver or (selfReviveCD > 59)
-
-      if shouldPlayAgain then
-        if not queuedRetry and type(queue_on_teleport) == "function" then
-          queuedRetry = true
-          pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
-        end
-        if #Players:GetPlayers() <= 1 and now - lastVote > 0.75 then
-          lastVote = now
-          pcall(function() VotePlayAgain:FireServer() end)
-        end
+      if #Players:GetPlayers() <= 1 and now - lastVote > 0.75 then
+        lastVote = now
+        pcall(function() VotePlayAgain:FireServer() end)
       end
 
       task.wait(0.15)
