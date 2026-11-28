@@ -58,6 +58,8 @@ local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local STUCK_DETOUR_SECONDS = 1.5
 local STUCK_CHANGE_TARGET_SECONDS = 10.0
 local BLACKLIST_DURATION_SECONDS = 300 -- 5 minutes
+local DEATH_RETRY_DELAY_SECONDS = 5 -- Wait 5s after dying before pressing Play Again
+local DRONE_MAX_COOLDOWN_SECONDS = 60
 local BORDER_AVOID_RADIUS = 16
 
 local function getChar() return lp.Character end
@@ -471,55 +473,71 @@ local function findOpenOutdoorSpot(myPos, char)
   return bestPos
 end
 
-local function isOwnedByLocalPlayer(obj)
-  if not obj then return false end
-  local uidStr = tostring(lp.UserId)
-  if obj:HasTag(uidStr) then return true end
-  if obj:GetAttribute("OwnerUserId") == lp.UserId or tostring(obj:GetAttribute("Owner") or "") == uidStr then
-    return true
-  end
-  local ownerVal = obj:FindFirstChild("Owner") or obj:FindFirstChild("OwnerUserId")
-  if ownerVal and (ownerVal.Value == lp or ownerVal.Value == lp.UserId or tostring(ownerVal.Value) == uidStr) then
-    return true
-  end
-  return false
-end
-
 local function findHealingDrone()
-  local searchRoots = { workspace }
-  for _, folderName in ipairs({ "Drones", "Characters", "Entities", "Special" }) do
-    local f = workspace:FindFirstChild(folderName)
-    if f then table.insert(searchRoots, f) end
+  local direct = workspace:FindFirstChild("Healing Drone")
+  if direct then
+    return direct
   end
-  local char = getChar()
-  if char then table.insert(searchRoots, char) end
-
-  for _, root in ipairs(searchRoots) do
-    for _, c in ipairs(root:GetDescendants()) do
-      if c.Name:lower():find("healing") and c.Name:lower():find("drone") then
-        if isOwnedByLocalPlayer(c) or c:GetAttribute("SelfReviveCD") ~= nil then
-          return c
-        end
-      end
+  for _, c in ipairs(workspace:GetDescendants()) do
+    if c.Name == "Healing Drone" then
+      return c
     end
   end
   return nil
 end
 
+local function normalizeCooldownValue(val)
+  if type(val) ~= "number" then return nil end
+  local nowClock = os.clock()
+  local nowTick = tick()
+  if val > nowClock + 5 and val < nowClock + 3600 then
+    return math.max(0, val - nowClock)
+  elseif val > nowTick + 5 and val < nowTick + 3600 then
+    return math.max(0, val - nowTick)
+  end
+  return val
+end
+
 local function getHealingDroneCooldown(drone)
   if not drone then return nil end
-  for _, attrName in ipairs({ "SelfReviveCD", "ReviveCD", "ReviveCooldown", "Cooldown", "CD" }) do
-    local val = drone:GetAttribute(attrName)
-    if type(val) == "number" then
-      return val
+  local scriptObj = drone:FindFirstChild("HealingDroneScript")
+  local sources = { drone, scriptObj }
+  local cdKeys = {
+    "SelfReviveCD", "SelfReviveCooldown", "ReviveCD", "ReviveCooldown",
+    "ReviveTimer", "HealCD", "HealCooldown", "DroneCD", "Cooldown", "CD"
+  }
+
+  for _, src in ipairs(sources) do
+    if src then
+      for _, key in ipairs(cdKeys) do
+        local norm = normalizeCooldownValue(src:GetAttribute(key))
+        if norm ~= nil then
+          return norm
+        end
+      end
+      for attrName, raw in pairs(src:GetAttributes()) do
+        local lower = tostring(attrName):lower()
+        if lower:find("cd") or lower:find("cooldown") or lower:find("revive") or lower:find("timer") then
+          local norm = normalizeCooldownValue(raw)
+          if norm ~= nil then
+            return norm
+          end
+        end
+      end
+      for _, child in ipairs(src:GetDescendants()) do
+        if child:IsA("NumberValue") or child:IsA("IntValue") then
+          local lower = child.Name:lower()
+          if lower:find("cd") or lower:find("cooldown") or lower:find("revive") or lower:find("timer") then
+            local norm = normalizeCooldownValue(child.Value)
+            if norm ~= nil then
+              return norm
+            end
+          end
+        end
+      end
     end
   end
-  for _, childName in ipairs({ "SelfReviveCD", "ReviveCD", "ReviveCooldown", "Cooldown", "CD" }) do
-    local child = drone:FindFirstChild(childName)
-    if child and (child:IsA("NumberValue") or child:IsA("IntValue")) then
-      return child.Value
-    end
-  end
+
   return 0
 end
 
@@ -658,6 +676,7 @@ end
 local usingMed = false
 local reloading = false
 local queuedRetry = false
+local diedAt = nil
 local lastAttack = 0
 local lastShot = 0
 local shotCounter = 0
@@ -688,8 +707,9 @@ task.spawn(function()
     local now = os.clock()
 
     -- 0. Death / Healing Drone Cooldown / Auto-Retry (Solo):
-    -- If cooldown > 60s (or no Healing Drone / GameOver): press Play Again immediately.
-    -- If cooldown <= 60s (including 0 / not on cooldown): wait until revived.
+    -- Wait DEATH_RETRY_DELAY_SECONDS (5s) after dying before deciding to press Play Again.
+    -- If cooldown <= 60s (and Healing Drone exists, not GameOver): wait until revived.
+    -- If cooldown > 60s (or no Healing Drone / GameOver): press Play Again after 5s.
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
     local isGameOver = workspace:GetAttribute("GameOver") == true
@@ -697,17 +717,27 @@ task.spawn(function()
 
     if not isReallyDead then
       queuedRetry = false
+      diedAt = nil
     else
+      if not diedAt then
+        diedAt = now
+      end
+
+      if (now - diedAt) < DEATH_RETRY_DELAY_SECONDS then
+        task.wait(0.15)
+        continue
+      end
+
       local healingDrone = findHealingDrone()
       local droneCooldown = getHealingDroneCooldown(healingDrone)
 
-      if healingDrone and not isGameOver and (droneCooldown == nil or droneCooldown <= 60) then
+      if healingDrone and not isGameOver and (droneCooldown == nil or droneCooldown <= DRONE_MAX_COOLDOWN_SECONDS) then
         -- Cooldown <= 60s (or not on cooldown): wait until revived
         task.wait(0.15)
         continue
       end
 
-      -- Cooldown > 60s, no Healing Drone, or GameOver: press Play Again immediately
+      -- Cooldown > 60s, no Healing Drone, or GameOver: press Play Again after 5s wait
       if not queuedRetry and type(queue_on_teleport) == "function" then
         queuedRetry = true
         pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
