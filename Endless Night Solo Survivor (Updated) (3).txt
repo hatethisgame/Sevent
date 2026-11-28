@@ -7,6 +7,7 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
 
 local lp = Players.LocalPlayer
 while not lp do task.wait(0.1); lp = Players.LocalPlayer end
@@ -55,8 +56,21 @@ local SHOOT_RANGE = 50
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local CLOSE_ZOMBIE_ENGAGE_DIST = 18
 local STUCK_DETOUR_SECONDS = 3.0
+local TARGET_WALK_SPEED = 32
 
 local function getChar() return lp.Character end
+
+-- Continuous WalkSpeed = 32 loop
+task.spawn(function()
+  while isAlive() do
+    local c = getChar()
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if h and h.Health > 0 and h.WalkSpeed ~= TARGET_WALK_SPEED then
+      h.WalkSpeed = TARGET_WALK_SPEED
+    end
+    RunService.Heartbeat:Wait()
+  end
+end)
 
 -- Detect UI timer freeze or explicit "remaining" HUD text
 local cachedTimerLabel = nil
@@ -299,6 +313,10 @@ end
 
 local function setSprint(char, on)
   if not char then return end
+  local hum = char:FindFirstChildOfClass("Humanoid")
+  if hum and hum.WalkSpeed ~= TARGET_WALK_SPEED then
+    hum.WalkSpeed = TARGET_WALK_SPEED
+  end
   local hunger = char:GetAttribute("Hunger") or 0
   if on and hunger <= 2 then on = false end
   if char:GetAttribute("SprintingClient") ~= on then
@@ -437,6 +455,34 @@ local function triggerInstantPrompt(prompt)
   end
 end
 
+local function triggerInstantMed(hum, med)
+  if not hum or not med then return end
+  pcall(function()
+    if med.Parent ~= hum.Parent then
+      hum:EquipTool(med)
+    end
+    local useEvt = med:FindFirstChild("Use")
+    if useEvt and useEvt:IsA("RemoteEvent") then
+      useEvt:FireServer()
+    elseif useEvt and useEvt:IsA("RemoteFunction") then
+      useEvt:InvokeServer()
+    end
+    local beginUse = med:FindFirstChild("BeginUse")
+    local endUse = med:FindFirstChild("EndUse")
+    if beginUse and beginUse:IsA("RemoteEvent") then
+      beginUse:FireServer()
+    end
+    if endUse and endUse:IsA("RemoteEvent") then
+      endUse:FireServer(true)
+    elseif endUse and endUse:IsA("RemoteFunction") then
+      endUse:InvokeServer(true)
+    end
+    if type(med.Activate) == "function" then
+      med:Activate()
+    end
+  end)
+end
+
 local usingMed = false
 local reloading = false
 local queuedRetry = false
@@ -445,6 +491,7 @@ local lastShot = 0
 local shotCounter = 0
 local lastPickup = 0
 local lastCrateFire = 0
+local lastMedClick = 0
 local lastVote = 0
 local itemBlacklist = {}
 local exitingBuildingSince = 0
@@ -521,29 +568,17 @@ task.spawn(function()
       continue
     end
 
+    hum.WalkSpeed = TARGET_WALK_SPEED
     setSprint(char, not usingMed)
 
-    -- 1. Emergency Heal
-    if not usingMed and hum.Health < 65 and not char:GetAttribute("Downed") then
+    -- 1. Instant Click Heal (Bandage / Medkit without hold wait)
+    if hum.Health < 65 and not char:GetAttribute("Downed") and (now - lastMedClick) >= 0.45 then
       local med = findTool("Medkit") or findTool("Bandage")
       if med then
+        lastMedClick = now
         usingMed = true
-        task.spawn(function()
-          pcall(function()
-            hum:EquipTool(med)
-            task.wait(0.05)
-            local beginUse = med:FindFirstChild("BeginUse")
-            local endUse = med:FindFirstChild("EndUse")
-            local stats = med:FindFirstChild("Stats")
-            local useTime = (stats and stats:GetAttribute("UseTime")) or 3
-            if beginUse and endUse then
-              beginUse:FireServer()
-              task.wait(useTime + 0.1)
-              if isAlive() then endUse:FireServer(true) end
-            end
-          end)
-          usingMed = false
-        end)
+        triggerInstantMed(hum, med)
+        usingMed = false
       end
     end
 
