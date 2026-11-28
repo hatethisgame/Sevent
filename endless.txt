@@ -55,7 +55,7 @@ local ARMOR_RANK = {
 local SHOOT_RANGE = 50
 local KITE_SAFE_DIST = 20
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
-local STUCK_DETOUR_SECONDS = 3.0
+local STUCK_DETOUR_SECONDS = 1.5
 
 local function getChar() return lp.Character end
 
@@ -211,23 +211,72 @@ end
 
 local function isHittingWallAhead(myPos, lookDir, char)
   local flatDir = Vector3.new(lookDir.X, 0, lookDir.Z)
-  if flatDir.Magnitude < 0.05 then return false end
+  if flatDir.Magnitude < 0.05 then return false, nil end
   local params = buildWorldFilter(char)
   local origin = myPos + Vector3.new(0, 1.5, 0)
-  local hit = workspace:Raycast(origin, flatDir.Unit * 3.8, params)
-  return hit ~= nil
+  local hit = workspace:Raycast(origin, flatDir.Unit * 4.2, params)
+  return hit ~= nil, hit
 end
 
-local function findDetourPoint(myPos, destPos, char, preferSign)
+-- Build a 2-step "tap-to-move" route that slides along building walls and turns around corners toward doorways
+local function findTapToMoveDetour(myPos, destPos, char, preferSign)
   local params = buildWorldFilter(char)
   local origin = myPos + Vector3.new(0, 2, 0)
   local toDest = Vector3.new(destPos.X - myPos.X, 0, destPos.Z - myPos.Z)
-  local baseDir = toDest.Magnitude > 0.1 and toDest.Unit or Vector3.new(1, 0, 0)
+  local destDist = toDest.Magnitude
+  local baseDir = destDist > 0.1 and toDest.Unit or Vector3.new(1, 0, 0)
 
+  -- Check if an exterior wall blocks the straight line toward the target (e.g. item inside a house)
+  local wallHit = workspace:Raycast(origin, baseDir * math.min(destDist, 24), params)
   local sideOrder = preferSign >= 0 and { 1, -1 } or { -1, 1 }
-  local anglesDeg = { 65, 95, 125 }
-  local stepDist = 14
 
+  if wallHit and wallHit.Normal then
+    local flatNormal = Vector3.new(wallHit.Normal.X, 0, wallHit.Normal.Z)
+    if flatNormal.Magnitude > 0.05 then
+      flatNormal = flatNormal.Unit
+      local bestTap1, bestTap2 = nil, nil
+      local bestWallScore = -9999
+
+      for _, sign in ipairs(sideOrder) do
+        -- Tangent vector parallel to the blocking wall
+        local tangent = Vector3.new(-flatNormal.Z * sign, 0, flatNormal.X * sign)
+        local slideReach = 18
+        local slideRes = workspace:Raycast(origin, tangent * slideReach, params)
+        local clearSlide = slideRes and (slideRes.Position - origin).Magnitude or slideReach
+
+        if clearSlide >= 6.0 then
+          local stepSlide = math.min(slideReach, clearSlide - 2.0)
+          local tap1 = myPos + tangent * stepSlide
+
+          -- Second tap turns past the corner / along the adjacent side toward the doorway
+          local turnDir = (-flatNormal * 0.75 + tangent * 0.66).Unit
+          local tap1Origin = tap1 + Vector3.new(0, 2, 0)
+          local turnRes = workspace:Raycast(tap1Origin, turnDir * 14, params)
+          local clearTurn = turnRes and (turnRes.Position - tap1Origin).Magnitude or 14
+          local tap2 = tap1 + turnDir * math.max(5, math.min(12, clearTurn - 2.0))
+
+          local distAfter = (Vector3.new(destPos.X - tap2.X, 0, destPos.Z - tap2.Z)).Magnitude
+          local score = (clearSlide * 1.8) + (clearTurn * 1.4) - (distAfter * 0.3) + (sign == preferSign and 4 or 0)
+          if score > bestWallScore then
+            bestWallScore = score
+            bestTap1 = tap1
+            bestTap2 = tap2
+          end
+        end
+      end
+
+      if bestTap1 then
+        if bestTap2 and (bestTap2 - bestTap1).Magnitude > 3.5 then
+          return { bestTap1, bestTap2 }
+        end
+        return { bestTap1 }
+      end
+    end
+  end
+
+  -- General multi-angle tap-to-move scan around obstacles
+  local anglesDeg = { 55, 85, 115, 145 }
+  local stepDist = 15
   local bestPoint = nil
   local bestScore = -9999
 
@@ -242,8 +291,8 @@ local function findDetourPoint(myPos, destPos, char, preferSign)
       )
       local res = workspace:Raycast(origin, dir * stepDist, params)
       local clearDist = res and (res.Position - origin).Magnitude or stepDist
-      if clearDist >= 6.5 then
-        local candidate = myPos + dir * math.min(stepDist, clearDist - 2.5)
+      if clearDist >= 6.0 then
+        local candidate = myPos + dir * math.min(stepDist, clearDist - 2.2)
         local distAfter = (Vector3.new(destPos.X - candidate.X, 0, destPos.Z - candidate.Z)).Magnitude
         local score = (clearDist * 2.0) - (distAfter * 0.25) + (sign == preferSign and 3 or 0)
         if score > bestScore then
@@ -259,7 +308,7 @@ local function findDetourPoint(myPos, destPos, char, preferSign)
     bestPoint = myPos + fallbackDir * 12
   end
 
-  return bestPoint
+  return { bestPoint }
 end
 
 local function measureOpennessAt(pos, char)
@@ -507,11 +556,11 @@ local lastPathTime = 0
 local lastTargetDist = 999
 local lastProgressTime = os.clock()
 
--- Wall-collision & detour state (triggers after 3 seconds stuck/against wall)
+-- Wall-collision & "tap-to-move" detour state (triggers after 1.5 seconds stuck/against wall)
 local stuckSince = 0
 local lastAnchorPos = nil
-local detourPoint = nil
-local detourUntil = 0
+local detourQueue = {}
+local detourStepUntil = 0
 local detourSign = 1
 local detourCountForTarget = 0
 
@@ -687,7 +736,7 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement & 3-Second Wall-Stuck Detour System:
+    -- 4. Movement & 1.5-Second Wall-Stuck "Tap-to-Move" Detour System:
     -- Keep 20-stud spacing & exit cramped buildings ONLY during Remaining Zombies event.
     local crampedNow = isCrampedSpace(myPos, char)
     local shouldExitToOpenSpace = false
@@ -789,7 +838,7 @@ task.spawn(function()
       end
     end
 
-    -- Detect if stuck / colliding with a wall for > 3 seconds and reroute around obstacle toward same goal
+    -- Detect if stuck / colliding with a wall for > 1.5s and trigger tap-to-move detour along wall toward doorway
     if usingMed then
       stuckSince = 0
       lastAnchorPos = myPos
@@ -799,7 +848,7 @@ task.spawn(function()
       local flatVel = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
       local hitWall = isHittingWallAhead(myPos, hrp.CFrame.LookVector, char)
 
-      if movedFromAnchor >= 3.5 and flatVel >= 4.0 and not hitWall then
+      if movedFromAnchor >= 2.8 and flatVel >= 4.5 and not hitWall then
         lastAnchorPos = myPos
         stuckSince = 0
       else
@@ -808,29 +857,42 @@ task.spawn(function()
         elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
           hum.Jump = true
           detourSign = -detourSign
-          detourPoint = findDetourPoint(myPos, goalPos, char, detourSign)
-          detourUntil = now + 1.65
+          detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign)
+          detourStepUntil = now + 1.35
           stuckSince = 0
           lastAnchorPos = myPos
           currentWaypoints = {}
           lastPathTime = 0
           detourCountForTarget = detourCountForTarget + 1
 
-          -- If still stuck after 2 detour attempts on the same target object, temporarily blacklist it
-          if goalObj and detourCountForTarget >= 3 then
+          -- If still unreachable after 4 tap-to-move wall detours on the same target, temporarily blacklist it
+          if goalObj and detourCountForTarget >= 4 then
             itemBlacklist[goalObj] = now + 20
             currentTargetKey = nil
+            detourQueue = {}
             detourCountForTarget = 0
           end
         end
       end
     end
 
-    -- Execute active detour around wall first, then resume pathing to original goal
-    if detourPoint and now < detourUntil and (Vector3.new(detourPoint.X - myPos.X, 0, detourPoint.Z - myPos.Z)).Magnitude > 3.5 then
-      hum:MoveTo(detourPoint)
-    else
-      detourPoint = nil
+    -- Execute active tap-to-move detour waypoints first, then resume pathing to original goal
+    if #detourQueue > 0 then
+      local tapTarget = detourQueue[1]
+      local flatDistTap = (Vector3.new(tapTarget.X - myPos.X, 0, tapTarget.Z - myPos.Z)).Magnitude
+      if flatDistTap <= 3.5 or now >= detourStepUntil then
+        table.remove(detourQueue, 1)
+        if #detourQueue > 0 then
+          detourStepUntil = now + 1.25
+        else
+          lastPathTime = 0
+        end
+      else
+        hum:MoveTo(tapTarget)
+      end
+    end
+
+    if #detourQueue == 0 then
       if goalObj then
         local dToTarget = (goalPos - myPos).Magnitude
         if goalObj ~= currentTargetKey then
@@ -843,7 +905,7 @@ task.spawn(function()
           if dToTarget < lastTargetDist - 1.5 then
             lastTargetDist = dToTarget
             lastProgressTime = now
-          elseif now - lastProgressTime > 7.5 then
+          elseif now - lastProgressTime > 8.5 then
             itemBlacklist[goalObj] = now + 25
             currentTargetKey = nil
             currentWaypoints = {}
@@ -851,19 +913,28 @@ task.spawn(function()
           end
         end
 
-        if now - lastPathTime > 1.2 or #currentWaypoints == 0 then
+        if now - lastPathTime > 1.0 or #currentWaypoints == 0 then
           lastPathTime = now
-          local path = PathfindingService:CreatePath({AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true})
+          local path = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
           local ok = pcall(function() path:ComputeAsync(myPos, goalPos) end)
           if ok and path.Status == Enum.PathStatus.Success then
             currentWaypoints = path:GetWaypoints()
             currentWpIdx = 2
           else
             currentWaypoints = {}
+            -- Pathfinding couldn't find an indoor route yet: tap-to-move around the exterior wall to find the door
+            if detourCountForTarget < 3 then
+              detourSign = -detourSign
+              detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign)
+              detourStepUntil = now + 1.35
+              detourCountForTarget = detourCountForTarget + 1
+            end
           end
         end
 
-        if #currentWaypoints > 0 and currentWpIdx <= #currentWaypoints then
+        if #detourQueue > 0 then
+          hum:MoveTo(detourQueue[1])
+        elseif #currentWaypoints > 0 and currentWpIdx <= #currentWaypoints then
           local wp = currentWaypoints[currentWpIdx]
           if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
           hum:MoveTo(wp.Position)
