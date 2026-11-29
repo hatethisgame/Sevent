@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry + 15-Stud Important Collecting Aura)
+-- Endless Night Solo Survivor (Standalone + Auto-Retry + All Unowned Guns + Machine Gun Crowd Rule)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -48,11 +48,23 @@ local GUN_RANK = {
   ["Heavy Revolver"] = 48, ["Revolver"] = 45, ["Pistol"] = 30
 }
 
+local MACHINE_GUN_TYPE = {
+  ["Minigun"] = true,
+  ["LMG"] = true,
+  ["Combat SMG"] = true,
+  ["Uzi"] = true,
+  ["Infiltrator Uzi"] = true,
+  ["Assault Rifle"] = true,
+  ["AK-47"] = true,
+  ["Ray Gun"] = true,
+}
+
 local ARMOR_RANK = {
   ["Light Armor"] = 1, ["Medium Armor"] = 2, ["Heavy Armor"] = 3
 }
 
 local SHOOT_RANGE = 50
+local MACHINE_GUN_CROWD_THRESHOLD = 15 -- Use machine gun type only when > 15 zombies in 50 studs
 local KITE_SAFE_DIST = 20
 local AURA_COLLECT_RADIUS = 15
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
@@ -555,31 +567,49 @@ local function getBestMelee()
   return best, bestScore
 end
 
-local function getBestGun(requireAmmo)
+local function hasGunAmmo(gun, char)
+  if not gun then return false end
+  local stats = gun:FindFirstChild("Stats")
+  local ammoType = stats and stats:GetAttribute("AmmoType")
+  local mag = gun:GetAttribute("Ammo") or 0
+  local reserve = 0
+  if ammoType == "Energy" then
+    reserve = math.floor(((char and char:GetAttribute("AlienEnergy")) or 0) / math.max(1, (stats and stats:GetAttribute("AmmoUse")) or 1))
+  elseif ammoType and lp:FindFirstChild("Ammo") then
+    reserve = lp.Ammo:GetAttribute(ammoType) or 0
+  end
+  return mag > 0 or reserve > 0
+end
+
+local function getBestGun(requireAmmo, preferMachineGun)
   local char = getChar()
   local best, bestScore = nil, -1
   for _, container in ipairs({lp.Backpack, char}) do
     if container then
       for _, t in ipairs(container:GetChildren()) do
         if t:IsA("Tool") and t:GetAttribute("ToolType") == "Gun" then
-          local stats = t:FindFirstChild("Stats")
-          local ammoType = stats and stats:GetAttribute("AmmoType")
-          local mag = t:GetAttribute("Ammo") or 0
-          local reserve = 0
-          if ammoType == "Energy" then
-            reserve = math.floor(((char and char:GetAttribute("AlienEnergy")) or 0) / math.max(1, (stats and stats:GetAttribute("AmmoUse")) or 1))
-          elseif ammoType and lp:FindFirstChild("Ammo") then
-            reserve = lp.Ammo:GetAttribute(ammoType) or 0
-          end
-          if not requireAmmo or mag > 0 or reserve > 0 then
-            local sc = GUN_RANK[t.Name] or 20
-            if sc > bestScore then bestScore = sc; best = t end
+          local isMg = MACHINE_GUN_TYPE[t.Name] == true
+          if (preferMachineGun == nil) or (isMg == preferMachineGun) then
+            if not requireAmmo or hasGunAmmo(t, char) then
+              local sc = GUN_RANK[t.Name] or 20
+              if sc > bestScore then bestScore = sc; best = t end
+            end
           end
         end
       end
     end
   end
   return best, bestScore
+end
+
+local function getCombatGun(requireAmmo, zombiesIn50)
+  if zombiesIn50 > MACHINE_GUN_CROWD_THRESHOLD then
+    local mg = getBestGun(requireAmmo, true)
+    if mg then return mg end
+  end
+  local nonMg = getBestGun(requireAmmo, false)
+  if nonMg then return nonMg end
+  return getBestGun(requireAmmo, nil)
 end
 
 local function isCrateOpenedOrUnavailable(obj)
@@ -594,27 +624,27 @@ local function isCrateOpenedOrUnavailable(obj)
   return false
 end
 
-local function getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+local function getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore)
   local it = item:GetAttribute("ItemType")
   local tt = item:GetAttribute("ToolType")
   if it == "Food" and hunger < 75 then return 140 end
   if (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then return 125 end
   if it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then return 120 end
-  if tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then return 115 end
+  if tt == "Gun" and not findTool(item.Name) then return 115 end
   if tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then return 105 end
   if it == "Ammo" then return 70 end
   if it == "Resource" then return 55 end
   return 0
 end
 
-local function shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+local function shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore)
   local it = item:GetAttribute("ItemType")
   local tt = item:GetAttribute("ToolType")
   if it == "Ammo" or it == "Resource" then return true end
   if it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then return true end
   if it == "Food" and hunger < 92 then return true end
   if (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then return true end
-  if tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then return true end
+  if tt == "Gun" and not findTool(item.Name) then return true end
   if tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then return true end
   return false
 end
@@ -885,6 +915,7 @@ task.spawn(function()
     local myPos = hrp.Position
     local repulse = Vector3.zero
     local nearestZombie, nearestZombiePos, nearestDist = nil, nil, 999
+    local zombiesIn50 = 0
     local nearbyTargets = {}
     local charsFolder = workspace:FindFirstChild("Characters")
     if charsFolder then
@@ -894,6 +925,9 @@ task.spawn(function()
           local diff = myPos - zPos
           local flat = Vector3.new(diff.X, 0, diff.Z)
           local d = flat.Magnitude
+          if d <= SHOOT_RANGE then
+            zombiesIn50 = zombiesIn50 + 1
+          end
           if d < nearestDist then
             nearestDist = d
             nearestZombie = m
@@ -911,13 +945,12 @@ task.spawn(function()
       end
     end
 
-    -- 3. 15-Stud Collecting Aura (Important Items Only) & Nearby Crate Opening
+    -- 3. 15-Stud Collecting Aura (All Ammo + All Unowned Guns + Important Items) & Nearby Crate Opening
     local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
     local droppedFolder = workspace:FindFirstChild("DroppedItems")
     local _, myBestMeleeScore = getBestMelee()
-    local _, myBestGunScore = getBestGun(false)
 
     if crateModel and cratePrompt and crateDist <= 14 and now - lastCrateFire > 0.35 then
       lastCrateFire = now
@@ -934,7 +967,7 @@ task.spawn(function()
         if (not itemBlacklist[item] or itemBlacklist[item] < now) and (not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now) then
           local d = (item:GetPivot().Position - myPos).Magnitude
           if d <= AURA_COLLECT_RADIUS then
-            if shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore) then
+            if shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore) then
               if not isRemainingEvent then
                 if not pickupAttemptStartedAt[item] then
                   pickupAttemptStartedAt[item] = now
@@ -1024,7 +1057,7 @@ task.spawn(function()
           local curDist = (pivPos - myPos).Magnitude
           local curPrio = 75
           if currentTargetKey:IsA("BasePart") or currentTargetKey:IsA("Model") then
-            local p = getImportantItemPriority(currentTargetKey, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+            local p = getImportantItemPriority(currentTargetKey, hunger, myArmorRank, myBestMeleeScore)
             if p > 0 then curPrio = p end
           end
           bestScore = curPrio - curDist * 0.35
@@ -1063,7 +1096,7 @@ task.spawn(function()
             if not isPositionNearForbiddenBorder(p) and math.abs(p.Y - myPos.Y) < 12 then
               local d = (p - myPos).Magnitude
               if d < 350 then
-                local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+                local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore)
                 if prio > 0 then
                   local align = getOppositeAlignment(myPos, p, oppositeWayDir)
                   if oppositeWayDir and align >= 0.15 then
@@ -1225,7 +1258,7 @@ task.spawn(function()
 
     -- 5. Combat
     if not usingMed and nearestZombie then
-      local gun = getBestGun(true)
+      local gun = getCombatGun(true, zombiesIn50)
       local usedGun = reloading
       if gun and nearestDist <= SHOOT_RANGE then
         local stats = gun:FindFirstChild("Stats")
