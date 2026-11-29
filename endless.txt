@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry + Dedicated 25-Stud Aura + Anti-3Min Freeze)
+-- Endless Night Solo Survivor (Standalone + Auto-Retry + 25-Stud Aura + Gas Mask + MG >= 5 + Bloater Blast Avoid)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -66,6 +66,8 @@ local SHOOT_RANGE = 50
 local MACHINE_GUN_CROWD_THRESHOLD = 5
 local KITE_SAFE_DIST = 20
 local AURA_COLLECT_RADIUS = 25
+local BLOATER_AVOID_RADIUS = 20
+local BLOATER_AVOID_SECONDS = 3.0
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local STUCK_DETOUR_SECONDS = 1.5
 local STUCK_CHANGE_TARGET_SECONDS = 10.0
@@ -188,6 +190,108 @@ local function isRemainingZombiesEventActive(now)
   return false
 end
 
+-- Bloater explosion danger zones (stay > 20 studs away for 3s after death)
+local bloaterBlastZones = {} -- { pos = Vector3, expiresAt = number }
+local trackedBloaterLastPos = {} -- [Model] = Vector3
+
+local function isBloaterName(name)
+  if type(name) ~= "string" then return false end
+  return name:lower():find("bloater") ~= nil
+end
+
+local function recordBloaterBlast(pos, now)
+  if typeof(pos) ~= "Vector3" then return end
+  table.insert(bloaterBlastZones, {
+    pos = pos,
+    expiresAt = now + BLOATER_AVOID_SECONDS,
+  })
+end
+
+local function updateBloaterBlastZones(charsFolder, now)
+  for i = #bloaterBlastZones, 1, -1 do
+    if bloaterBlastZones[i].expiresAt <= now then
+      table.remove(bloaterBlastZones, i)
+    end
+  end
+
+  local seenThisTick = {}
+  if charsFolder then
+    for _, m in ipairs(charsFolder:GetChildren()) do
+      if m:IsA("Model") and isBloaterName(m.Name) then
+        seenThisTick[m] = true
+        local okPos, pos = pcall(function() return m:GetPivot().Position end)
+        if okPos and typeof(pos) == "Vector3" then
+          local hum = m:FindFirstChildOfClass("Humanoid") or m:FindFirstChild("MockHumanoid")
+          local deadNow = (m:GetAttribute("Dead") == true) or (not hum) or (hum.Health <= 0)
+          if deadNow then
+            if trackedBloaterLastPos[m] then
+              recordBloaterBlast(trackedBloaterLastPos[m] or pos, now)
+              trackedBloaterLastPos[m] = nil
+            end
+          else
+            trackedBloaterLastPos[m] = pos
+          end
+        end
+      end
+    end
+  end
+
+  for m, lastPos in pairs(trackedBloaterLastPos) do
+    if not seenThisTick[m] or not m or not m.Parent then
+      recordBloaterBlast(lastPos, now)
+      trackedBloaterLastPos[m] = nil
+    end
+  end
+end
+
+local function isNearBloaterBlast(pos, now, extraMargin)
+  if typeof(pos) ~= "Vector3" then return false end
+  local radius = BLOATER_AVOID_RADIUS + (extraMargin or 0)
+  for _, z in ipairs(bloaterBlastZones) do
+    if z.expiresAt > now then
+      local flatDist = (Vector3.new(pos.X - z.pos.X, 0, pos.Z - z.pos.Z)).Magnitude
+      if flatDist < radius then
+        return true, z.pos
+      end
+    end
+  end
+  return false, nil
+end
+
+local function pushPointAwayFromBloaterBlasts(pt, myPos, now)
+  if typeof(pt) ~= "Vector3" then return pt end
+  local adjusted = pt
+  local safeRadius = BLOATER_AVOID_RADIUS + 4
+  for _, z in ipairs(bloaterBlastZones) do
+    if z.expiresAt > now then
+      local flatPtToBlast = Vector3.new(adjusted.X - z.pos.X, 0, adjusted.Z - z.pos.Z)
+      if flatPtToBlast.Magnitude < safeRadius then
+        local awayDir = flatPtToBlast.Magnitude > 0.05 and flatPtToBlast.Unit
+          or Vector3.new(myPos.X - z.pos.X, 0, myPos.Z - z.pos.Z)
+        if awayDir.Magnitude < 0.05 then awayDir = Vector3.new(1, 0, 0) else awayDir = awayDir.Unit end
+        adjusted = Vector3.new(z.pos.X + awayDir.X * safeRadius, adjusted.Y, z.pos.Z + awayDir.Z * safeRadius)
+      end
+
+      local flatMeToBlast = Vector3.new(z.pos.X - myPos.X, 0, z.pos.Z - myPos.Z)
+      local flatMeToPt = Vector3.new(adjusted.X - myPos.X, 0, adjusted.Z - myPos.Z)
+      if flatMeToPt.Magnitude > 0.1 then
+        local dir = flatMeToPt.Unit
+        local proj = flatMeToBlast:Dot(dir)
+        if proj > 0 and proj < flatMeToPt.Magnitude then
+          local closest = Vector3.new(myPos.X + dir.X * proj, z.pos.Y, myPos.Z + dir.Z * proj)
+          local perpDist = (Vector3.new(z.pos.X - closest.X, 0, z.pos.Z - closest.Z)).Magnitude
+          if perpDist < safeRadius then
+            local sideDir = Vector3.new(myPos.X - z.pos.X, 0, myPos.Z - z.pos.Z)
+            if sideDir.Magnitude < 0.05 then sideDir = Vector3.new(-dir.Z, 0, dir.X) else sideDir = sideDir.Unit end
+            adjusted = Vector3.new(z.pos.X + sideDir.X * safeRadius, adjusted.Y, z.pos.Z + sideDir.Z * safeRadius)
+          end
+        end
+      end
+    end
+  end
+  return adjusted
+end
+
 -- Cached border barrier positions (refreshed every 2.0s)
 local cachedBorderPositions = {}
 local lastBorderScanAt = 0
@@ -294,6 +398,13 @@ local function isPositionNearForbiddenBorder(pos)
   return false
 end
 
+local function sanitizeGoalPoint(pt, myPos, now)
+  if typeof(pt) ~= "Vector3" then return pt end
+  local safe = pushPointAwayFromBorder(pt, myPos)
+  safe = pushPointAwayFromBloaterBlasts(safe, myPos, now)
+  return safe
+end
+
 -- Reusable RaycastParams
 local sharedRayParams = RaycastParams.new()
 sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -323,7 +434,7 @@ local function isHittingWallAhead(myPos, lookDir, char)
   return hit ~= nil, hit
 end
 
-local function findTapToMoveDetour(myPos, destPos, char, preferSign)
+local function findTapToMoveDetour(myPos, destPos, char, preferSign, now)
   local params = getWorldFilter(char)
   local origin = myPos + Vector3.new(0, 2, 0)
   local toDest = Vector3.new(destPos.X - myPos.X, 0, destPos.Z - myPos.Z)
@@ -348,17 +459,18 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
 
         if clearSlide >= 6.0 then
           local stepSlide = math.min(slideReach, clearSlide - 2.0)
-          local tap1 = pushPointAwayFromBorder(myPos + tangent * stepSlide, myPos)
+          local tap1 = sanitizeGoalPoint(myPos + tangent * stepSlide, myPos, now)
 
           local turnDir = (-flatNormal * 0.75 + tangent * 0.66).Unit
           local tap1Origin = tap1 + Vector3.new(0, 2, 0)
           local turnRes = workspace:Raycast(tap1Origin, turnDir * 14, params)
           local clearTurn = turnRes and (turnRes.Position - tap1Origin).Magnitude or 14
-          local tap2 = pushPointAwayFromBorder(tap1 + turnDir * math.max(5, math.min(12, clearTurn - 2.0)), myPos)
+          local tap2 = sanitizeGoalPoint(tap1 + turnDir * math.max(5, math.min(12, clearTurn - 2.0)), myPos, now)
 
           local distAfter = (Vector3.new(destPos.X - tap2.X, 0, destPos.Z - tap2.Z)).Magnitude
-          local borderPenalty = (isPositionNearForbiddenBorder(tap1) and 500 or 0) + (isPositionNearForbiddenBorder(tap2) and 500 or 0)
-          local score = (clearSlide * 1.8) + (clearTurn * 1.4) - (distAfter * 0.3) - borderPenalty + (sign == preferSign and 4 or 0)
+          local dangerPenalty = ((isPositionNearForbiddenBorder(tap1) or isNearBloaterBlast(tap1, now, 2)) and 500 or 0)
+            + ((isPositionNearForbiddenBorder(tap2) or isNearBloaterBlast(tap2, now, 2)) and 500 or 0)
+          local score = (clearSlide * 1.8) + (clearTurn * 1.4) - (distAfter * 0.3) - dangerPenalty + (sign == preferSign and 4 or 0)
           if score > bestWallScore then
             bestWallScore = score
             bestTap1 = tap1
@@ -393,10 +505,10 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
       local res = workspace:Raycast(origin, dir * stepDist, params)
       local clearDist = res and (res.Position - origin).Magnitude or stepDist
       if clearDist >= 6.0 then
-        local candidate = pushPointAwayFromBorder(myPos + dir * math.min(stepDist, clearDist - 2.2), myPos)
+        local candidate = sanitizeGoalPoint(myPos + dir * math.min(stepDist, clearDist - 2.2), myPos, now)
         local distAfter = (Vector3.new(destPos.X - candidate.X, 0, destPos.Z - candidate.Z)).Magnitude
-        local borderPenalty = isPositionNearForbiddenBorder(candidate) and 500 or 0
-        local score = (clearDist * 2.0) - (distAfter * 0.25) - borderPenalty + (sign == preferSign and 3 or 0)
+        local dangerPenalty = (isPositionNearForbiddenBorder(candidate) or isNearBloaterBlast(candidate, now, 2)) and 500 or 0
+        local score = (clearDist * 2.0) - (distAfter * 0.25) - dangerPenalty + (sign == preferSign and 3 or 0)
         if score > bestScore then
           bestScore = score
           bestPoint = candidate
@@ -407,7 +519,7 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
 
   if not bestPoint then
     local fallbackDir = Vector3.new(-baseDir.Z * preferSign, 0, baseDir.X * preferSign)
-    bestPoint = pushPointAwayFromBorder(myPos + fallbackDir * 12, myPos)
+    bestPoint = sanitizeGoalPoint(myPos + fallbackDir * 12, myPos, now)
   end
 
   return { bestPoint }
@@ -448,7 +560,7 @@ local function isCrampedSpace(pos, char)
   return false, info
 end
 
-local function findOpenOutdoorSpot(myPos, char)
+local function findOpenOutdoorSpot(myPos, char, now)
   local bestPos = nil
   local bestScore = -999
   local radii = { 18, 32 }
@@ -457,8 +569,8 @@ local function findOpenOutdoorSpot(myPos, char)
   for _, r in ipairs(radii) do
     for i = 0, samples - 1 do
       local ang = (i / samples) * math.pi * 2
-      local candidate = pushPointAwayFromBorder(myPos + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r), myPos)
-      if not isPositionNearForbiddenBorder(candidate) then
+      local candidate = sanitizeGoalPoint(myPos + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r), myPos, now)
+      if not isPositionNearForbiddenBorder(candidate) and not isNearBloaterBlast(candidate, now, 2) then
         local info = measureOpennessAt(candidate, char)
         if info.minWallDist >= 8.5 and (not info.hasCeiling or info.ceilingHeight >= 15) then
           local adjusted = info.score - (r * 0.15)
@@ -732,7 +844,7 @@ local function findNearestCrate(blacklist, now, myPos)
         local prompt = c:FindFirstChildWhichIsA("ProximityPrompt", true)
         if prompt and prompt.Enabled then
           local okPivot, pivotPos = pcall(function() return c:GetPivot().Position end)
-          if okPivot and typeof(pivotPos) == "Vector3" and not isPositionNearForbiddenBorder(pivotPos) then
+          if okPivot and typeof(pivotPos) == "Vector3" and not isPositionNearForbiddenBorder(pivotPos) and not isNearBloaterBlast(pivotPos, now, 0) then
             local d = myPos and (pivotPos - myPos).Magnitude or 0
             if d < bestDist then
               bestDist = d
@@ -755,7 +867,7 @@ local lastCrateScanAt = 0
 local function getCachedNearestCrate(blacklist, now, myPos)
   if cachedCrateResult and (now - lastCrateScanAt) < 2.5 then
     local c = cachedCrateResult.crate
-    if c and c.Parent and not isCrateOpenedOrUnavailable(c) and (not blacklist[c] or blacklist[c] < now) then
+    if c and c.Parent and not isCrateOpenedOrUnavailable(c) and (not blacklist[c] or blacklist[c] < now) and not isNearBloaterBlast(cachedCrateResult.pos, now, 0) then
       local d = (cachedCrateResult.pos - myPos).Magnitude
       return c, cachedCrateResult.prompt, cachedCrateResult.pos, d
     end
@@ -1008,7 +1120,7 @@ task.spawn(function()
       end
     end
 
-    -- 2. Scan zombies
+    -- 2. Scan zombies & Bloater explosion zones
     local isRemainingEvent = isRemainingZombiesEventActive(now)
     local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 32
 
@@ -1018,6 +1130,18 @@ task.spawn(function()
     local zombiesIn50 = 0
     local nearbyTargets = {}
     local charsFolder = workspace:FindFirstChild("Characters")
+    updateBloaterBlastZones(charsFolder, now)
+
+    for _, z in ipairs(bloaterBlastZones) do
+      if z.expiresAt > now then
+        local flatBlast = Vector3.new(myPos.X - z.pos.X, 0, myPos.Z - z.pos.Z)
+        local dBlast = flatBlast.Magnitude
+        if dBlast < BLOATER_AVOID_RADIUS + 4 and dBlast > 0.05 then
+          repulse = repulse + flatBlast.Unit * (140 / math.max(1, dBlast))
+        end
+      end
+    end
+
     if charsFolder then
       for _, m in ipairs(charsFolder:GetChildren()) do
         if isZombie(m) then
@@ -1058,13 +1182,20 @@ task.spawn(function()
       triggerInstantPrompt(cratePrompt)
     end
 
-    if not isRemainingEvent and currentTargetKey and (not currentTargetKey.Parent or (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey))) then
-      local wasNear = (currentGoalPos and (currentGoalPos - myPos).Magnitude < 16)
-      if wasNear then
-        triggerFailedTargetOppositeWay(nil, currentGoalPos, myPos, now)
-      else
+    if not isRemainingEvent and currentTargetKey then
+      local curPos = currentTargetKey.Parent and getItemPosition(currentTargetKey) or nil
+      local blockedByBlast = curPos and isNearBloaterBlast(curPos, now, 0) or false
+      if blockedByBlast then
         currentTargetKey = nil
         currentGoalPos = nil
+      elseif (not currentTargetKey.Parent or (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey))) then
+        local wasNear = (currentGoalPos and (currentGoalPos - myPos).Magnitude < 16)
+        if wasNear then
+          triggerFailedTargetOppositeWay(nil, currentGoalPos, myPos, now)
+        else
+          currentTargetKey = nil
+          currentGoalPos = nil
+        end
       end
     end
 
@@ -1092,7 +1223,7 @@ task.spawn(function()
     if shouldExitToOpenSpace then
       if (not outdoorTargetSpot or (outdoorTargetSpot - myPos).Magnitude < 4) and (now - lastOutdoorSearchAt >= 1.5) then
         lastOutdoorSearchAt = now
-        outdoorTargetSpot = findOpenOutdoorSpot(myPos, char)
+        outdoorTargetSpot = findOpenOutdoorSpot(myPos, char, now)
       end
       if outdoorTargetSpot then
         goalPos = outdoorTargetSpot
@@ -1124,7 +1255,7 @@ task.spawn(function()
         and (not itemBlacklist[currentTargetKey] or itemBlacklist[currentTargetKey] < now)
         and not (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey)) then
         local pivPos = getItemPosition(currentTargetKey)
-        if pivPos and not isPositionNearForbiddenBorder(pivPos) and (pivPos - myPos).Magnitude < 350 then
+        if pivPos and not isPositionNearForbiddenBorder(pivPos) and not isNearBloaterBlast(pivPos, now, 0) and (pivPos - myPos).Magnitude < 350 then
           goalObj = currentTargetKey
           goalPos = pivPos
         end
@@ -1134,7 +1265,7 @@ task.spawn(function()
         local bestScore = -math.huge
         local foundOppositeGoal = false
 
-        if crateModel and cratePos and crateDist < 350 then
+        if crateModel and cratePos and crateDist < 350 and not isNearBloaterBlast(cratePos, now, 0) then
           local align = getOppositeAlignment(myPos, cratePos, oppositeWayDir)
           if oppositeWayDir and align >= 0.15 then
             foundOppositeGoal = true
@@ -1155,7 +1286,7 @@ task.spawn(function()
             if scanned > MAX_GOAL_SCAN_PER_TICK then break end
             if not itemBlacklist[item] or itemBlacklist[item] < now then
               local p = getItemPosition(item)
-              if p and not isPositionNearForbiddenBorder(p) then
+              if p and not isPositionNearForbiddenBorder(p) and not isNearBloaterBlast(p, now, 0) then
                 local d = (p - myPos).Magnitude
                 if d < 350 then
                   local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, char, ownMask)
@@ -1194,11 +1325,11 @@ task.spawn(function()
         if oppositeWayDir then
           local rawOpp = myPos + oppositeWayDir * 24
           local hitOpp = isHittingWallAhead(myPos, oppositeWayDir, char)
-          if hitOpp or isPositionNearForbiddenBorder(rawOpp) then
-            local detours = findTapToMoveDetour(myPos, rawOpp, char, detourSign)
-            goalPos = detours[1] or pushPointAwayFromBorder(rawOpp, myPos)
+          if hitOpp or isPositionNearForbiddenBorder(rawOpp) or isNearBloaterBlast(rawOpp, now, 2) then
+            local detours = findTapToMoveDetour(myPos, rawOpp, char, detourSign, now)
+            goalPos = detours[1] or sanitizeGoalPoint(rawOpp, myPos, now)
           else
-            goalPos = pushPointAwayFromBorder(rawOpp, myPos)
+            goalPos = sanitizeGoalPoint(rawOpp, myPos, now)
           end
         else
           local angle = now * 0.5
@@ -1211,7 +1342,7 @@ task.spawn(function()
     end
 
     if goalPos then
-      goalPos = pushPointAwayFromBorder(goalPos, myPos)
+      goalPos = sanitizeGoalPoint(goalPos, myPos, now)
     end
 
     if goalObj ~= currentTargetKey then
@@ -1254,7 +1385,7 @@ task.spawn(function()
         elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
           hum.Jump = true
           detourSign = -detourSign
-          detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign)
+          detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign, now)
           detourStepUntil = now + 1.35
           stuckSince = 0
           lastAnchorPos = myPos
@@ -1265,7 +1396,7 @@ task.spawn(function()
     end
 
     if #detourQueue > 0 then
-      local tapTarget = pushPointAwayFromBorder(detourQueue[1], myPos)
+      local tapTarget = sanitizeGoalPoint(detourQueue[1], myPos, now)
       detourQueue[1] = tapTarget
       local flatDistTap = (Vector3.new(tapTarget.X - myPos.X, 0, tapTarget.Z - myPos.Z)).Magnitude
       if flatDistTap <= 3.5 or now >= detourStepUntil then
@@ -1301,7 +1432,7 @@ task.spawn(function()
           else
             currentWaypoints = {}
             detourSign = -detourSign
-            detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign)
+            detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign, now)
             detourStepUntil = now + 1.35
           end
         end
@@ -1311,17 +1442,17 @@ task.spawn(function()
         elseif #currentWaypoints > 0 and currentWpIdx <= #currentWaypoints then
           local wp = currentWaypoints[currentWpIdx]
           if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-          local safeWpPos = pushPointAwayFromBorder(wp.Position, myPos)
+          local safeWpPos = sanitizeGoalPoint(wp.Position, myPos, now)
           hum:MoveTo(safeWpPos)
           if (Vector3.new(safeWpPos.X - myPos.X, 0, safeWpPos.Z - myPos.Z)).Magnitude < 5 then
             currentWpIdx = currentWpIdx + 1
           end
         elseif goalPos then
-          hum:MoveTo(pushPointAwayFromBorder(goalPos, myPos))
+          hum:MoveTo(sanitizeGoalPoint(goalPos, myPos, now))
         end
       elseif goalPos then
         currentTargetKey = nil
-        hum:MoveTo(pushPointAwayFromBorder(goalPos, myPos))
+        hum:MoveTo(sanitizeGoalPoint(goalPos, myPos, now))
       end
     end
 
