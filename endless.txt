@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry)
+-- Endless Night Solo Survivor (Optimized - No FPS Drop)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -64,10 +64,9 @@ local BORDER_AVOID_RADIUS = 16
 
 local function getChar() return lp.Character end
 
--- Infinite Yield style loopws / loopwalkspeed (active immediately on run, speed = 32)
+-- Infinite Yield style loopws / loopwalkspeed (throttled safely without Stepped spam)
 local walkSpeedValue = 32
 local loopWalkSpeedActive = true
-local loopWsSteppedConn = nil
 local loopWsPropConn = nil
 local boundHumanoid = nil
 
@@ -95,34 +94,9 @@ local function bindWalkSpeedHumanoid(char)
   end
 end
 
-local function startLoopWalkSpeed(speed)
-  if type(speed) == "number" and speed > 0 then
-    walkSpeedValue = speed
-  end
-  loopWalkSpeedActive = true
-  bindWalkSpeedHumanoid(getChar())
-  if not loopWsSteppedConn then
-    loopWsSteppedConn = RunService.Stepped:Connect(function()
-      if not isAlive() then
-        if loopWsSteppedConn then loopWsSteppedConn:Disconnect(); loopWsSteppedConn = nil end
-        if loopWsPropConn then loopWsPropConn:Disconnect(); loopWsPropConn = nil end
-        return
-      end
-      if not loopWalkSpeedActive then return end
-      local c = getChar()
-      local h = c and c:FindFirstChildOfClass("Humanoid")
-      if h ~= boundHumanoid then
-        bindWalkSpeedHumanoid(c)
-      elseif h then
-        applyWalkSpeed(h)
-      end
-    end)
-  end
-end
+bindWalkSpeedHumanoid(getChar())
 
-startLoopWalkSpeed(32)
-
--- Detect UI timer freeze or explicit "remaining" HUD text
+-- Detect UI timer freeze or explicit "remaining" HUD text (throttled scan)
 local cachedTimerLabel = nil
 local lastTimerText = nil
 local lastTimerChangeAt = os.clock()
@@ -168,7 +142,7 @@ local function isRemainingZombiesEventActive(now)
   local playerGui = lp:FindFirstChildOfClass("PlayerGui")
   if not playerGui then return false end
 
-  if now - lastTimerScanAt >= 0.4 or not cachedTimerLabel or not cachedTimerLabel.Parent then
+  if now - lastTimerScanAt >= 1.5 or not cachedTimerLabel or not cachedTimerLabel.Parent then
     lastTimerScanAt = now
     findTimerLabel(playerGui)
   end
@@ -191,7 +165,6 @@ local function isRemainingZombiesEventActive(now)
       lastTimerChangeAt = now
       return false
     end
-    -- If UI timer hasn't changed for > 1.35s, the clock is frozen for the Remaining Zombies wave
     if (now - lastTimerChangeAt) >= 1.35 then
       return true
     end
@@ -200,7 +173,10 @@ local function isRemainingZombiesEventActive(now)
   return false
 end
 
--- Collect border barrier positions using Workspace.Map.Border.BorderTransparency
+-- Cached border barrier positions (refreshed every 2.0s instead of every frame)
+local cachedBorderPositions = {}
+local lastBorderScanAt = 0
+
 local function readBorderTransparency(obj)
   if not obj then return nil end
   local okAttr, attrVal = pcall(function() return obj:GetAttribute("BorderTransparency") end)
@@ -218,11 +194,19 @@ local function readBorderTransparency(obj)
   return nil
 end
 
-local function getForbiddenBorderPositions()
+local function refreshForbiddenBorderPositions(now)
+  if now - lastBorderScanAt < 2.0 then
+    return cachedBorderPositions
+  end
+  lastBorderScanAt = now
+
   local positions = {}
   local map = workspace:FindFirstChild("Map")
   local borderObj = map and map:FindFirstChild("Border")
-  if not borderObj then return positions end
+  if not borderObj then
+    cachedBorderPositions = positions
+    return positions
+  end
 
   local rootTransparency = readBorderTransparency(borderObj)
   local isRootActive = (rootTransparency == nil) or (rootTransparency < 1)
@@ -246,11 +230,12 @@ local function getForbiddenBorderPositions()
     end
   end
 
+  cachedBorderPositions = positions
   return positions
 end
 
 local function pushPointAwayFromBorder(pt, myPos)
-  local borderPositions = getForbiddenBorderPositions()
+  local borderPositions = cachedBorderPositions
   if #borderPositions == 0 or typeof(pt) ~= "Vector3" then return pt end
 
   local adjusted = pt
@@ -284,7 +269,7 @@ local function pushPointAwayFromBorder(pt, myPos)
 end
 
 local function isPositionNearForbiddenBorder(pos)
-  local borderPositions = getForbiddenBorderPositions()
+  local borderPositions = cachedBorderPositions
   if #borderPositions == 0 or typeof(pos) ~= "Vector3" then return false end
   for _, barrierPos in ipairs(borderPositions) do
     if (Vector3.new(pos.X - barrierPos.X, 0, pos.Z - barrierPos.Z)).Magnitude < (BORDER_AVOID_RADIUS + 2) then
@@ -294,38 +279,42 @@ local function isPositionNearForbiddenBorder(pos)
   return false
 end
 
-local function buildWorldFilter(char)
-  local params = RaycastParams.new()
-  params.FilterType = Enum.RaycastFilterType.Exclude
-  local exclude = {}
-  if char then table.insert(exclude, char) end
-  local charsFolder = workspace:FindFirstChild("Characters")
-  if charsFolder then table.insert(exclude, charsFolder) end
-  local droppedFolder = workspace:FindFirstChild("DroppedItems")
-  if droppedFolder then table.insert(exclude, droppedFolder) end
-  params.FilterDescendantsInstances = exclude
-  params.IgnoreWater = true
-  return params
+-- Reusable RaycastParams (avoids allocating new RaycastParams dozens of times per tick)
+local sharedRayParams = RaycastParams.new()
+sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
+sharedRayParams.IgnoreWater = true
+local lastFilterChar = nil
+
+local function getWorldFilter(char)
+  if char ~= lastFilterChar then
+    lastFilterChar = char
+    local exclude = {}
+    if char then table.insert(exclude, char) end
+    local charsFolder = workspace:FindFirstChild("Characters")
+    if charsFolder then table.insert(exclude, charsFolder) end
+    local droppedFolder = workspace:FindFirstChild("DroppedItems")
+    if droppedFolder then table.insert(exclude, droppedFolder) end
+    sharedRayParams.FilterDescendantsInstances = exclude
+  end
+  return sharedRayParams
 end
 
 local function isHittingWallAhead(myPos, lookDir, char)
   local flatDir = Vector3.new(lookDir.X, 0, lookDir.Z)
   if flatDir.Magnitude < 0.05 then return false, nil end
-  local params = buildWorldFilter(char)
+  local params = getWorldFilter(char)
   local origin = myPos + Vector3.new(0, 1.5, 0)
   local hit = workspace:Raycast(origin, flatDir.Unit * 4.2, params)
   return hit ~= nil, hit
 end
 
--- Build a 2-step "tap-to-move" route that slides along building walls and turns around corners toward doorways
 local function findTapToMoveDetour(myPos, destPos, char, preferSign)
-  local params = buildWorldFilter(char)
+  local params = getWorldFilter(char)
   local origin = myPos + Vector3.new(0, 2, 0)
   local toDest = Vector3.new(destPos.X - myPos.X, 0, destPos.Z - myPos.Z)
   local destDist = toDest.Magnitude
   local baseDir = destDist > 0.1 and toDest.Unit or Vector3.new(1, 0, 0)
 
-  -- Check if an exterior wall blocks the straight line toward the target (e.g. item inside a house)
   local wallHit = workspace:Raycast(origin, baseDir * math.min(destDist, 24), params)
   local sideOrder = preferSign >= 0 and { 1, -1 } or { -1, 1 }
 
@@ -337,7 +326,6 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
       local bestWallScore = -9999
 
       for _, sign in ipairs(sideOrder) do
-        -- Tangent vector parallel to the blocking wall
         local tangent = Vector3.new(-flatNormal.Z * sign, 0, flatNormal.X * sign)
         local slideReach = 18
         local slideRes = workspace:Raycast(origin, tangent * slideReach, params)
@@ -347,7 +335,6 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
           local stepSlide = math.min(slideReach, clearSlide - 2.0)
           local tap1 = pushPointAwayFromBorder(myPos + tangent * stepSlide, myPos)
 
-          -- Second tap turns past the corner / along the adjacent side toward the doorway
           local turnDir = (-flatNormal * 0.75 + tangent * 0.66).Unit
           local tap1Origin = tap1 + Vector3.new(0, 2, 0)
           local turnRes = workspace:Raycast(tap1Origin, turnDir * 14, params)
@@ -374,7 +361,6 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
     end
   end
 
-  -- General multi-angle tap-to-move scan around obstacles
   local anglesDeg = { 55, 85, 115, 145 }
   local stepDist = 15
   local bestPoint = nil
@@ -413,11 +399,11 @@ local function findTapToMoveDetour(myPos, destPos, char, preferSign)
 end
 
 local function measureOpennessAt(pos, char)
-  local params = buildWorldFilter(char)
+  local params = getWorldFilter(char)
   local origin = pos + Vector3.new(0, 2, 0)
   local minWallDist = 999
   local totalWallDist = 0
-  local dirs = 12
+  local dirs = 6
   for i = 0, dirs - 1 do
     local ang = (i / dirs) * math.pi * 2
     local dir = Vector3.new(math.cos(ang), 0, math.sin(ang)) * 18
@@ -450,8 +436,8 @@ end
 local function findOpenOutdoorSpot(myPos, char)
   local bestPos = nil
   local bestScore = -999
-  local radii = { 16, 26, 38 }
-  local samples = 16
+  local radii = { 18, 32 }
+  local samples = 8
 
   for _, r in ipairs(radii) do
     for i = 0, samples - 1 do
@@ -474,16 +460,7 @@ local function findOpenOutdoorSpot(myPos, char)
 end
 
 local function findHealingDrone()
-  local direct = workspace:FindFirstChild("Healing Drone")
-  if direct then
-    return direct
-  end
-  for _, c in ipairs(workspace:GetDescendants()) do
-    if c.Name == "Healing Drone" then
-      return c
-    end
-  end
-  return nil
+  return workspace:FindFirstChild("Healing Drone")
 end
 
 local function normalizeCooldownValue(val)
@@ -683,7 +660,10 @@ local shotCounter = 0
 local lastPickup = 0
 local lastCrateFire = 0
 local lastVote = 0
+local lastOutdoorSearchAt = 0
+local lastBlacklistCleanupAt = 0
 local itemBlacklist = {}
+local pickupAttemptCooldown = {}
 local exitingBuildingSince = 0
 local outdoorTargetSpot = nil
 local currentTargetKey = nil
@@ -693,8 +673,6 @@ local lastPathTime = 0
 local lastTargetDist = 999
 local lastProgressTime = os.clock()
 
--- Wall-collision & "tap-to-move" detour state:
--- 1.5s wall collision -> try tap-to-move detour; >10s stuck on same target -> switch target
 local stuckSince = 0
 local targetStuckStart = 0
 local lastAnchorPos = nil
@@ -706,10 +684,24 @@ task.spawn(function()
   while isAlive() do
     local now = os.clock()
 
-    -- 0. Death / Healing Drone Cooldown / Auto-Retry (Solo):
-    -- Wait DEATH_RETRY_DELAY_SECONDS (5s) after dying before deciding to press Play Again.
-    -- If cooldown <= 60s (and Healing Drone exists, not GameOver): wait until revived.
-    -- If cooldown > 60s (or no Healing Drone / GameOver): press Play Again after 5s.
+    -- Periodic memory cleanup for expired blacklist/pickup cooldown entries (every 15s)
+    if now - lastBlacklistCleanupAt >= 15 then
+      lastBlacklistCleanupAt = now
+      for obj, exp in pairs(itemBlacklist) do
+        if exp < now or not obj or not obj.Parent then
+          itemBlacklist[obj] = nil
+        end
+      end
+      for obj, exp in pairs(pickupAttemptCooldown) do
+        if exp < now or not obj or not obj.Parent then
+          pickupAttemptCooldown[obj] = nil
+        end
+      end
+    end
+
+    refreshForbiddenBorderPositions(now)
+
+    -- 0. Death / Healing Drone Cooldown / Auto-Retry (Solo)
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
     local isGameOver = workspace:GetAttribute("GameOver") == true
@@ -724,7 +716,7 @@ task.spawn(function()
       end
 
       if (now - diedAt) < DEATH_RETRY_DELAY_SECONDS then
-        task.wait(0.15)
+        task.wait(0.2)
         continue
       end
 
@@ -732,12 +724,10 @@ task.spawn(function()
       local droneCooldown = getHealingDroneCooldown(healingDrone)
 
       if healingDrone and not isGameOver and (droneCooldown == nil or droneCooldown <= DRONE_MAX_COOLDOWN_SECONDS) then
-        -- Cooldown <= 60s (or not on cooldown): wait until revived
-        task.wait(0.15)
+        task.wait(0.2)
         continue
       end
 
-      -- Cooldown > 60s, no Healing Drone, or GameOver: press Play Again after 5s wait
       if not queuedRetry and type(queue_on_teleport) == "function" then
         queuedRetry = true
         pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
@@ -747,7 +737,7 @@ task.spawn(function()
         pcall(function() VotePlayAgain:FireServer() end)
       end
 
-      task.wait(0.15)
+      task.wait(0.2)
       continue
     end
 
@@ -759,12 +749,13 @@ task.spawn(function()
       continue
     end
 
-    applyWalkSpeed(hum)
+    if hum ~= boundHumanoid then
+      bindWalkSpeedHumanoid(char)
+    else
+      applyWalkSpeed(hum)
+    end
 
-    -- 1. Heal rule:
-    -- HP < 40%: use Medkit (fallback Bandage)
-    -- HP 40% - 60%: use Bandage (fallback Medkit)
-    -- After finishing, if HP > 60%, stop using bandage/medkit
+    -- 1. Heal rule
     local hpPct = getHpPercent(hum)
     if not usingMed and hpPct <= 60 and not char:GetAttribute("Downed") then
       local med = nil
@@ -791,12 +782,7 @@ task.spawn(function()
             end
           end)
           task.wait(0.05)
-          local curHum = getChar() and getChar():FindFirstChildOfClass("Humanoid")
-          if not curHum or getHpPercent(curHum) > 60 then
-            usingMed = false
-          else
-            usingMed = false
-          end
+          usingMed = false
         end)
       end
     end
@@ -834,53 +820,56 @@ task.spawn(function()
       end
     end
 
-    -- 3. Auto-open crate & pick up loot (paused during Remaining Zombies event until cleared)
+    -- 3. Auto-open crate & pick up loot (with per-item pickup cooldown so full inventory doesn't spam remotes)
     local crateModel, cratePrompt, cratePos, crateDist = findNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
     local droppedFolder = workspace:FindFirstChild("DroppedItems")
 
     if not isRemainingEvent then
-      if crateModel and cratePrompt and crateDist <= 14 and now - lastCrateFire > 0.25 then
+      if crateModel and cratePrompt and crateDist <= 14 and now - lastCrateFire > 0.35 then
         lastCrateFire = now
         triggerInstantPrompt(cratePrompt)
       end
 
-      if droppedFolder and now - lastPickup > 0.2 then
+      if droppedFolder and now - lastPickup > 0.25 then
         lastPickup = now
         local _, myBestMeleeScore = getBestMelee()
         local _, myBestGunScore = getBestGun(false)
         for _, item in ipairs(droppedFolder:GetChildren()) do
-          local d = (item:GetPivot().Position - myPos).Magnitude
-          if d <= 12 then
-            local it = item:GetAttribute("ItemType")
-            local tt = item:GetAttribute("ToolType")
-            local shouldTake = false
-            if it == "Ammo" or it == "Resource" then
-              shouldTake = true
-            elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then
-              shouldTake = true
-            elseif it == "Food" and hunger < 92 then
-              shouldTake = true
-            elseif (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then
-              shouldTake = true
-            elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then
-              shouldTake = true
-            elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then
-              shouldTake = true
-            end
-            if shouldTake then
-              pcall(function() PickUpItem:FireServer(item) end)
+          if not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now then
+            local d = (item:GetPivot().Position - myPos).Magnitude
+            if d <= 12 then
+              local it = item:GetAttribute("ItemType")
+              local tt = item:GetAttribute("ToolType")
+              local shouldTake = false
+              if it == "Ammo" or it == "Resource" then
+                shouldTake = true
+              elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then
+                shouldTake = true
+              elseif it == "Food" and hunger < 92 then
+                shouldTake = true
+              elseif (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then
+                shouldTake = true
+              elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then
+                shouldTake = true
+              elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then
+                shouldTake = true
+              end
+              if shouldTake then
+                pickupAttemptCooldown[item] = now + 1.5
+                pcall(function() PickUpItem:FireServer(item) end)
+              end
             end
           end
         end
       end
     end
 
-    -- 4. Movement & 1.5-Second Wall-Stuck "Tap-to-Move" Detour + 10s Target Switch:
-    local crampedNow = isCrampedSpace(myPos, char)
+    -- 4. Movement & Detour
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
+      local crampedNow = isCrampedSpace(myPos, char)
       if crampedNow then
         if exitingBuildingSince == 0 then
           exitingBuildingSince = now
@@ -897,10 +886,10 @@ task.spawn(function()
       outdoorTargetSpot = nil
     end
 
-    -- Determine desired destination (goalPos) for current mode
     local goalObj, goalPos = nil, nil
     if shouldExitToOpenSpace then
-      if not outdoorTargetSpot or (outdoorTargetSpot - myPos).Magnitude < 4 or isCrampedSpace(outdoorTargetSpot, char) then
+      if (not outdoorTargetSpot or (outdoorTargetSpot - myPos).Magnitude < 4) and (now - lastOutdoorSearchAt >= 1.5) then
+        lastOutdoorSearchAt = now
         outdoorTargetSpot = findOpenOutdoorSpot(myPos, char)
       end
       if outdoorTargetSpot then
@@ -995,9 +984,6 @@ task.spawn(function()
       detourQueue = {}
     end
 
-    -- Detect if stuck / colliding with a wall:
-    -- > 1.5s: trigger tap-to-move detour along wall toward doorway
-    -- > 10.0s: give up on current target and switch to a different target
     if usingMed then
       stuckSince = 0
       lastAnchorPos = myPos
@@ -1041,7 +1027,6 @@ task.spawn(function()
       end
     end
 
-    -- Execute active tap-to-move detour waypoints first, then resume pathing to original goal
     if #detourQueue > 0 then
       local tapTarget = pushPointAwayFromBorder(detourQueue[1], myPos)
       detourQueue[1] = tapTarget
@@ -1072,7 +1057,7 @@ task.spawn(function()
           targetStuckStart = 0
         end
 
-        if currentTargetKey and (now - lastPathTime > 1.0 or #currentWaypoints == 0) then
+        if currentTargetKey and (now - lastPathTime > 1.25 or #currentWaypoints == 0) then
           lastPathTime = now
           local path = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
           local ok = pcall(function() path:ComputeAsync(myPos, goalPos) end)
@@ -1106,7 +1091,7 @@ task.spawn(function()
       end
     end
 
-    -- 5. Combat: Shoot with best available Gun within 50 studs, else Melee
+    -- 5. Combat
     if not usingMed and nearestZombie then
       local gun = getBestGun(true)
       local usedGun = reloading
@@ -1245,7 +1230,7 @@ task.spawn(function()
       end
     end
 
-    task.wait(0.1)
+    task.wait(0.12)
   end
 end)
 
