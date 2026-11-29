@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry + Opposite Way on Failed Target)
+-- Endless Night Solo Survivor (Standalone + Auto-Retry + Opportunistic Important Loot)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -593,6 +593,31 @@ local function isCrateOpenedOrUnavailable(obj)
   return false
 end
 
+local function getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+  local it = item:GetAttribute("ItemType")
+  local tt = item:GetAttribute("ToolType")
+  if it == "Food" and hunger < 75 then return 140 end
+  if (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then return 125 end
+  if it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then return 120 end
+  if tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then return 115 end
+  if tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then return 105 end
+  if it == "Ammo" then return 70 end
+  if it == "Resource" then return 55 end
+  return 0
+end
+
+local function shouldCollectItemInRange(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+  local it = item:GetAttribute("ItemType")
+  local tt = item:GetAttribute("ToolType")
+  if it == "Ammo" or it == "Resource" then return true end
+  if it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then return true end
+  if it == "Food" and hunger < 92 then return true end
+  if (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then return true end
+  if tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then return true end
+  if tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then return true end
+  return false
+end
+
 local function findNearestCrate(blacklist, now, myPos)
   local map = workspace:FindFirstChild("Map")
   local containers = {}
@@ -884,63 +909,45 @@ task.spawn(function()
       end
     end
 
-    -- 3. Auto-open crate & pick up loot (track unsuccessful pickup attempts)
+    -- 3. Collect important items/crates when in collecting range (works during both normal timer and Remaining Zombies event)
     local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
     local droppedFolder = workspace:FindFirstChild("DroppedItems")
+    local _, myBestMeleeScore = getBestMelee()
+    local _, myBestGunScore = getBestGun(false)
 
-    if not isRemainingEvent then
-      if crateModel and cratePrompt and crateDist <= 14 and now - lastCrateFire > 0.35 then
-        lastCrateFire = now
-        triggerInstantPrompt(cratePrompt)
-      end
+    if crateModel and cratePrompt and crateDist <= 14 and now - lastCrateFire > 0.35 then
+      lastCrateFire = now
+      triggerInstantPrompt(cratePrompt)
+    end
 
-      if droppedFolder and now - lastPickup > 0.25 then
-        lastPickup = now
-        local _, myBestMeleeScore = getBestMelee()
-        local _, myBestGunScore = getBestGun(false)
-        local scanned = 0
-        for _, item in ipairs(droppedFolder:GetChildren()) do
-          scanned = scanned + 1
-          if scanned > MAX_LOOT_SCAN_PER_TICK then break end
-          if not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now then
-            local d = (item:GetPivot().Position - myPos).Magnitude
-            if d <= 12 then
-              local it = item:GetAttribute("ItemType")
-              local tt = item:GetAttribute("ToolType")
-              local shouldTake = false
-              if it == "Ammo" or it == "Resource" then
-                shouldTake = true
-              elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then
-                shouldTake = true
-              elseif it == "Food" and hunger < 92 then
-                shouldTake = true
-              elseif (it == "Medical" or item.Name == "Medkit" or item.Name == "Bandage") then
-                shouldTake = true
-              elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) >= myBestGunScore then
-                shouldTake = true
-              elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then
-                shouldTake = true
-              end
-              if shouldTake then
+    if droppedFolder and now - lastPickup > 0.25 then
+      lastPickup = now
+      local scanned = 0
+      for _, item in ipairs(droppedFolder:GetChildren()) do
+        scanned = scanned + 1
+        if scanned > MAX_LOOT_SCAN_PER_TICK then break end
+        if (not itemBlacklist[item] or itemBlacklist[item] < now) and (not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now) then
+          local d = (item:GetPivot().Position - myPos).Magnitude
+          if d <= 12 then
+            if shouldCollectItemInRange(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore) then
+              if not isRemainingEvent then
                 if not pickupAttemptStartedAt[item] then
                   pickupAttemptStartedAt[item] = now
                 elseif (now - pickupAttemptStartedAt[item]) >= FAILED_PICKUP_WINDOW_SECONDS then
-                  -- Item still present after repeated pickup attempts -> failed target, go opposite way
                   local failPos = item:GetPivot().Position
                   triggerFailedTargetOppositeWay(item, failPos, myPos, now)
                 end
-                pickupAttemptCooldown[item] = now + 1.5
-                pcall(function() PickUpItem:FireServer(item) end)
               end
+              pickupAttemptCooldown[item] = now + 1.5
+              pcall(function() PickUpItem:FireServer(item) end)
             end
           end
         end
       end
     end
 
-    -- Check if active target disappeared/became invalid before completion
     if not isRemainingEvent and currentTargetKey and (not currentTargetKey.Parent or (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey))) then
       local wasNearOrAttempted = (currentGoalPos and (currentGoalPos - myPos).Magnitude < 16) or (pickupAttemptStartedAt[currentTargetKey] ~= nil)
       if wasNearOrAttempted then
@@ -951,7 +958,7 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement, Detour & Opposite Way Target Selection (Choice A)
+    -- 4. Movement, Detour & Opportunistic Important Target Switching
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       local crampedNow = isCrampedSpace(myPos, char)
@@ -1002,84 +1009,75 @@ task.spawn(function()
         end
       end
     elseif not isRemainingEvent then
-      -- Keep active target if still valid and not blacklisted
-      local keepCurrent = currentTargetKey
+      local bestScore = -math.huge
+      local foundOppositeGoal = false
+
+      -- Baseline score of current target so opportunistic nearby important items can preempt it when better/closer
+      if currentTargetKey
         and currentTargetKey.Parent
         and (not itemBlacklist[currentTargetKey] or itemBlacklist[currentTargetKey] < now)
-        and not (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey))
-
-      if keepCurrent then
+        and not (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey)) then
         local okPiv, pivPos = pcall(function() return currentTargetKey:GetPivot().Position end)
         if okPiv and typeof(pivPos) == "Vector3" and not isPositionNearForbiddenBorder(pivPos) and (pivPos - myPos).Magnitude < 350 then
+          local curDist = (pivPos - myPos).Magnitude
+          local curPrio = 75
+          if currentTargetKey:IsA("BasePart") or currentTargetKey:IsA("Model") then
+            local p = getImportantItemPriority(currentTargetKey, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+            if p > 0 then curPrio = p end
+          end
+          bestScore = curPrio - curDist * 0.35
           goalObj = currentTargetKey
           goalPos = pivPos
         end
       end
 
-      if not goalObj then
-        local bestScore = -math.huge
-        local foundOppositeGoal = false
-
-        if crateModel and cratePos and crateDist < 350 and math.abs(cratePos.Y - myPos.Y) < 16 then
-          local align = getOppositeAlignment(myPos, cratePos, oppositeWayDir)
-          if oppositeWayDir and align >= 0.15 then
-            foundOppositeGoal = true
-            local score = 150 + (align * 80) - crateDist * 0.35
-            if score > bestScore then
-              bestScore = score
-              goalObj = crateModel
-              goalPos = cratePos
-            end
-          elseif not oppositeWayDir then
-            local score = 75 - crateDist * 0.35
-            if score > bestScore then
-              bestScore = score
-              goalObj = crateModel
-              goalPos = cratePos
-            end
+      if crateModel and cratePos and crateDist < 350 and math.abs(cratePos.Y - myPos.Y) < 16 then
+        local align = getOppositeAlignment(myPos, cratePos, oppositeWayDir)
+        if oppositeWayDir and align >= 0.15 then
+          foundOppositeGoal = true
+          local score = 150 + (align * 80) - crateDist * 0.35
+          if score > bestScore then
+            bestScore = score
+            goalObj = crateModel
+            goalPos = cratePos
+          end
+        elseif not oppositeWayDir then
+          local score = 75 - crateDist * 0.35
+          if score > bestScore then
+            bestScore = score
+            goalObj = crateModel
+            goalPos = cratePos
           end
         end
+      end
 
-        if droppedFolder then
-          local _, myBestMeleeScore = getBestMelee()
-          local _, myBestGunScore = getBestGun(false)
-          local scanned = 0
-          for _, item in ipairs(droppedFolder:GetChildren()) do
-            scanned = scanned + 1
-            if scanned > MAX_LOOT_SCAN_PER_TICK then break end
-            if not itemBlacklist[item] or itemBlacklist[item] < now then
-              local p = item:GetPivot().Position
-              if not isPositionNearForbiddenBorder(p) and math.abs(p.Y - myPos.Y) < 12 then
-                local d = (p - myPos).Magnitude
-                if d < 350 then
-                  local it = item:GetAttribute("ItemType")
-                  local tt = item:GetAttribute("ToolType")
-                  local prio = 0
-                  if it == "Food" and hunger < 75 then prio = 140
-                  elseif (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then prio = 125
-                  elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then prio = 120
-                  elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then prio = 115
-                  elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then prio = 105
-                  elseif it == "Ammo" then prio = 70
-                  elseif it == "Resource" then prio = 55
-                  end
-                  if prio > 0 then
-                    local align = getOppositeAlignment(myPos, p, oppositeWayDir)
-                    if oppositeWayDir and align >= 0.15 then
-                      foundOppositeGoal = true
-                      local score = prio + 80 + (align * 60) - d * 0.35
-                      if score > bestScore then
-                        bestScore = score
-                        goalObj = item
-                        goalPos = p
-                      end
-                    elseif not oppositeWayDir then
-                      local score = prio - d * 0.35
-                      if score > bestScore then
-                        bestScore = score
-                        goalObj = item
-                        goalPos = p
-                      end
+      if droppedFolder then
+        local scanned = 0
+        for _, item in ipairs(droppedFolder:GetChildren()) do
+          scanned = scanned + 1
+          if scanned > MAX_LOOT_SCAN_PER_TICK then break end
+          if not itemBlacklist[item] or itemBlacklist[item] < now then
+            local p = item:GetPivot().Position
+            if not isPositionNearForbiddenBorder(p) and math.abs(p.Y - myPos.Y) < 12 then
+              local d = (p - myPos).Magnitude
+              if d < 350 then
+                local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, myBestGunScore)
+                if prio > 0 then
+                  local align = getOppositeAlignment(myPos, p, oppositeWayDir)
+                  if oppositeWayDir and align >= 0.15 then
+                    foundOppositeGoal = true
+                    local score = prio + 80 + (align * 60) - d * 0.35
+                    if score > bestScore then
+                      bestScore = score
+                      goalObj = item
+                      goalPos = p
+                    end
+                  elseif not oppositeWayDir then
+                    local score = prio - d * 0.35
+                    if score > bestScore then
+                      bestScore = score
+                      goalObj = item
+                      goalPos = p
                     end
                   end
                 end
@@ -1087,14 +1085,13 @@ task.spawn(function()
             end
           end
         end
-
-        if goalObj and foundOppositeGoal then
-          oppositeWayDir = nil
-          oppositeWalkUntil = 0
-        end
       end
 
-      -- Choice A: If no valid target exists in the opposite way, walk toward the opposite way (180 deg) to explore
+      if goalObj and foundOppositeGoal then
+        oppositeWayDir = nil
+        oppositeWalkUntil = 0
+      end
+
       if not goalPos then
         if oppositeWayDir then
           goalPos = myPos + oppositeWayDir * 24
