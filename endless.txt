@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry + 25-Stud Aura + Anti-2Min Loot Stop)
+-- Endless Night Solo Survivor (Standalone + Auto-Retry + 25-Stud Aura + Gas Mask + MG >= 5)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -64,7 +64,7 @@ local ARMOR_RANK = {
 }
 
 local SHOOT_RANGE = 50
-local MACHINE_GUN_CROWD_THRESHOLD = 15 -- Use machine gun type only when > 15 zombies in 50 studs
+local MACHINE_GUN_CROWD_THRESHOLD = 5 -- Switch to machine gun when >= 5 zombies in 50 studs
 local KITE_SAFE_DIST = 20
 local AURA_COLLECT_RADIUS = 25
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
@@ -553,6 +553,47 @@ local function findTool(name)
   return lp.Backpack:FindFirstChild(name)
 end
 
+local function isGasMaskName(name)
+  if type(name) ~= "string" then return false end
+  local lower = name:lower()
+  return lower == "gas mask" or lower == "gasmask" or (lower:find("gas") and lower:find("mask"))
+end
+
+local function hasGasMask(char)
+  if not char then char = getChar() end
+  if char then
+    if char:GetAttribute("GasMask") == true or char:GetAttribute("HasGasMask") == true then
+      return true
+    end
+    for _, desc in ipairs(char:GetDescendants()) do
+      if isGasMaskName(desc.Name) then
+        return true
+      end
+    end
+  end
+  if lp then
+    if lp:GetAttribute("GasMask") == true or lp:GetAttribute("HasGasMask") == true then
+      return true
+    end
+    for _, desc in ipairs(lp.Backpack:GetDescendants()) do
+      if isGasMaskName(desc.Name) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function isGasMaskItem(item)
+  if not item then return false end
+  if isGasMaskName(item.Name) then return true end
+  local it = tostring(item:GetAttribute("ItemType") or ""):lower()
+  if it:find("gasmask") or (it:find("gas") and it:find("mask")) then
+    return true
+  end
+  return false
+end
+
 local function getBestMelee()
   local char = getChar()
   local best, bestScore = nil, -1
@@ -605,7 +646,7 @@ local function getBestGun(requireAmmo, preferMachineGun)
 end
 
 local function getCombatGun(requireAmmo, zombiesIn50)
-  if zombiesIn50 > MACHINE_GUN_CROWD_THRESHOLD then
+  if zombiesIn50 >= MACHINE_GUN_CROWD_THRESHOLD then
     local mg = getBestGun(requireAmmo, true)
     if mg then return mg end
   end
@@ -626,7 +667,10 @@ local function isCrateOpenedOrUnavailable(obj)
   return false
 end
 
-local function getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore)
+local function getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, char)
+  if isGasMaskItem(item) then
+    return not hasGasMask(char) and 150 or 0
+  end
   local it = item:GetAttribute("ItemType")
   local tt = item:GetAttribute("ToolType")
   if it == "Food" and hunger < 75 then return 140 end
@@ -639,7 +683,10 @@ local function getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeSc
   return 0
 end
 
-local function shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore)
+local function shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore, char)
+  if isGasMaskItem(item) then
+    return not hasGasMask(char)
+  end
   local it = item:GetAttribute("ItemType")
   local tt = item:GetAttribute("ToolType")
   if it == "Ammo" or it == "Resource" then return true end
@@ -941,7 +988,7 @@ task.spawn(function()
       end
     end
 
-    -- 3. 25-Stud Collecting Aura (No Y restriction, Important Items Only) & Nearby Crate Opening
+    -- 3. 25-Stud Collecting Aura (No Y restriction, Important Items + Unowned Gas Mask) & Nearby Crate Opening
     local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
@@ -962,9 +1009,10 @@ task.spawn(function()
         if item and item.Parent and (not itemBlacklist[item] or itemBlacklist[item] < now) then
           local d = (item:GetPivot().Position - myPos).Magnitude
           if d <= AURA_COLLECT_RADIUS then
-            if (not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now) then
-              if shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore) then
-                pickupAttemptCooldown[item] = now + 1.25
+            if shouldCollectImportantItem(item, hunger, myArmorRank, myBestMeleeScore, char) then
+              local isMask = isGasMaskItem(item)
+              if isMask or (not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now) then
+                pickupAttemptCooldown[item] = now + (isMask and 0.35 or 1.25)
                 pcall(function() PickUpItem:FireServer(item) end)
               end
             end
@@ -1049,7 +1097,7 @@ task.spawn(function()
           local curDist = (pivPos - myPos).Magnitude
           local curPrio = 75
           if currentTargetKey:IsA("BasePart") or currentTargetKey:IsA("Model") then
-            local p = getImportantItemPriority(currentTargetKey, hunger, myArmorRank, myBestMeleeScore)
+            local p = getImportantItemPriority(currentTargetKey, hunger, myArmorRank, myBestMeleeScore, char)
             if p > 0 then curPrio = p end
           end
           bestScore = curPrio - curDist * 0.35 + (canSwitchTarget and 0 or 50)
@@ -1089,7 +1137,7 @@ task.spawn(function()
               if not isPositionNearForbiddenBorder(p) then
                 local d = (p - myPos).Magnitude
                 if d < 350 then
-                  local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore)
+                  local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, char)
                   if prio > 0 then
                     local align = getOppositeAlignment(myPos, p, oppositeWayDir)
                     if oppositeWayDir and align >= 0.15 then
