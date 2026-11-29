@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Optimized - No FPS Drop)
+-- Endless Night Solo Survivor (Standalone + Auto-Retry + Opposite Target Switch)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -60,11 +60,12 @@ local STUCK_CHANGE_TARGET_SECONDS = 10.0
 local BLACKLIST_DURATION_SECONDS = 300 -- 5 minutes
 local DEATH_RETRY_DELAY_SECONDS = 5 -- Wait 5s after dying before pressing Play Again
 local DRONE_MAX_COOLDOWN_SECONDS = 60
+local MAX_LOOT_SCAN_PER_TICK = 60
 local BORDER_AVOID_RADIUS = 16
 
 local function getChar() return lp.Character end
 
--- Infinite Yield style loopws / loopwalkspeed (throttled safely without Stepped spam)
+-- WalkSpeed management
 local walkSpeedValue = 32
 local loopWalkSpeedActive = true
 local loopWsPropConn = nil
@@ -173,7 +174,7 @@ local function isRemainingZombiesEventActive(now)
   return false
 end
 
--- Cached border barrier positions (refreshed every 2.0s instead of every frame)
+-- Cached border barrier positions (refreshed every 2.0s)
 local cachedBorderPositions = {}
 local lastBorderScanAt = 0
 
@@ -279,7 +280,7 @@ local function isPositionNearForbiddenBorder(pos)
   return false
 end
 
--- Reusable RaycastParams (avoids allocating new RaycastParams dozens of times per tick)
+-- Reusable RaycastParams
 local sharedRayParams = RaycastParams.new()
 sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
 sharedRayParams.IgnoreWater = true
@@ -625,6 +626,27 @@ local function findNearestCrate(blacklist, now, myPos)
   return bestCrate, bestPrompt, bestPos, bestDist
 end
 
+local cachedCrateResult = nil
+local lastCrateScanAt = 0
+
+local function getCachedNearestCrate(blacklist, now, myPos)
+  if cachedCrateResult and (now - lastCrateScanAt) < 2.5 then
+    local c = cachedCrateResult.crate
+    if c and c.Parent and not isCrateOpenedOrUnavailable(c) and (not blacklist[c] or blacklist[c] < now) then
+      local d = (cachedCrateResult.pos - myPos).Magnitude
+      return c, cachedCrateResult.prompt, cachedCrateResult.pos, d
+    end
+  end
+  lastCrateScanAt = now
+  local c, pr, pos, dist = findNearestCrate(blacklist, now, myPos)
+  if c then
+    cachedCrateResult = { crate = c, prompt = pr, pos = pos, dist = dist }
+  else
+    cachedCrateResult = nil
+  end
+  return c, pr, pos, dist
+end
+
 local function triggerInstantPrompt(prompt)
   if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return end
   pcall(function()
@@ -650,6 +672,14 @@ local function getHpPercent(hum)
   return (hum.Health / maxHp) * 100
 end
 
+local function getOppositeAlignmentScore(myPos, targetPos, oppositeDir)
+  if not oppositeDir or oppositeDir.Magnitude < 0.05 then return 0 end
+  local toTarget = Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z)
+  if toTarget.Magnitude < 0.1 then return 0 end
+  -- Dot product > 0 means in the opposite direction (~180 deg) from the failed target
+  return toTarget.Unit:Dot(oppositeDir.Unit)
+end
+
 local usingMed = false
 local reloading = false
 local queuedRetry = false
@@ -667,6 +697,9 @@ local pickupAttemptCooldown = {}
 local exitingBuildingSince = 0
 local outdoorTargetSpot = nil
 local currentTargetKey = nil
+local currentGoalPos = nil
+local preferredOppositeDir = nil
+local oppositePreferenceUntil = 0
 local currentWaypoints = {}
 local currentWpIdx = 1
 local lastPathTime = 0
@@ -680,11 +713,30 @@ local detourQueue = {}
 local detourStepUntil = 0
 local detourSign = 1
 
+local function abandonAndBlacklistTarget(obj, pos, myPos, now)
+  if obj then
+    itemBlacklist[obj] = now + BLACKLIST_DURATION_SECONDS
+  end
+  if pos and myPos then
+    local away = Vector3.new(myPos.X - pos.X, 0, myPos.Z - pos.Z)
+    if away.Magnitude > 0.1 then
+      preferredOppositeDir = away.Unit
+      oppositePreferenceUntil = now + 12.0
+    end
+  end
+  currentTargetKey = nil
+  currentGoalPos = nil
+  currentWaypoints = {}
+  detourQueue = {}
+  stuckSince = 0
+  targetStuckStart = 0
+  lastAnchorPos = myPos
+end
+
 task.spawn(function()
   while isAlive() do
     local now = os.clock()
 
-    -- Periodic memory cleanup for expired blacklist/pickup cooldown entries (every 15s)
     if now - lastBlacklistCleanupAt >= 15 then
       lastBlacklistCleanupAt = now
       for obj, exp in pairs(itemBlacklist) do
@@ -697,6 +749,10 @@ task.spawn(function()
           pickupAttemptCooldown[obj] = nil
         end
       end
+    end
+
+    if now >= oppositePreferenceUntil then
+      preferredOppositeDir = nil
     end
 
     refreshForbiddenBorderPositions(now)
@@ -820,8 +876,8 @@ task.spawn(function()
       end
     end
 
-    -- 3. Auto-open crate & pick up loot (with per-item pickup cooldown so full inventory doesn't spam remotes)
-    local crateModel, cratePrompt, cratePos, crateDist = findNearestCrate(itemBlacklist, now, myPos)
+    -- 3. Auto-open crate & pick up loot
+    local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
     local droppedFolder = workspace:FindFirstChild("DroppedItems")
@@ -836,7 +892,10 @@ task.spawn(function()
         lastPickup = now
         local _, myBestMeleeScore = getBestMelee()
         local _, myBestGunScore = getBestGun(false)
+        local scanned = 0
         for _, item in ipairs(droppedFolder:GetChildren()) do
+          scanned = scanned + 1
+          if scanned > MAX_LOOT_SCAN_PER_TICK then break end
           if not pickupAttemptCooldown[item] or pickupAttemptCooldown[item] < now then
             local d = (item:GetPivot().Position - myPos).Magnitude
             if d <= 12 then
@@ -866,7 +925,7 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement & Detour
+    -- 4. Movement, Detour & Opposite Target Selection
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       local crampedNow = isCrampedSpace(myPos, char)
@@ -917,53 +976,92 @@ task.spawn(function()
         end
       end
     elseif not isRemainingEvent then
-      local bestScore = -1
-      if crateModel and cratePos and crateDist < 500 and math.abs(cratePos.Y - myPos.Y) < 16 then
-        local crateScore = 75 - crateDist * 0.25
-        if crateScore > bestScore then
-          bestScore = crateScore
-          goalObj = crateModel
-          goalPos = cratePos
+      -- Keep active target if still valid and not blacklisted
+      local keepCurrent = currentTargetKey
+        and currentTargetKey.Parent
+        and (not itemBlacklist[currentTargetKey] or itemBlacklist[currentTargetKey] < now)
+        and not (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey))
+
+      if keepCurrent then
+        local okPiv, pivPos = pcall(function() return currentTargetKey:GetPivot().Position end)
+        if okPiv and typeof(pivPos) == "Vector3" and not isPositionNearForbiddenBorder(pivPos) and (pivPos - myPos).Magnitude < 350 then
+          goalObj = currentTargetKey
+          goalPos = pivPos
         end
       end
 
-      if droppedFolder then
-        local _, myBestMeleeScore = getBestMelee()
-        local _, myBestGunScore = getBestGun(false)
-        for _, item in ipairs(droppedFolder:GetChildren()) do
-          if not itemBlacklist[item] or itemBlacklist[item] < now then
-            local p = item:GetPivot().Position
-            if not isPositionNearForbiddenBorder(p) and math.abs(p.Y - myPos.Y) < 12 then
-              local d = (p - myPos).Magnitude
-              if d < 500 then
-                local it = item:GetAttribute("ItemType")
-                local tt = item:GetAttribute("ToolType")
-                local prio = 0
-                if it == "Food" and hunger < 75 then prio = 140
-                elseif (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then prio = 125
-                elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then prio = 120
-                elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then prio = 115
-                elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then prio = 105
-                elseif it == "Ammo" then prio = 70
-                elseif it == "Resource" then prio = 55
-                end
-                if prio > 0 then
-                  local score = prio - d * 0.25
-                  if score > bestScore then
-                    bestScore = score
-                    goalObj = item
-                    goalPos = p
+      if not goalObj then
+        local bestScore = -math.huge
+        local hasOppositeCandidate = false
+
+        if crateModel and cratePos and crateDist < 350 and math.abs(cratePos.Y - myPos.Y) < 16 then
+          local oppScore = getOppositeAlignmentScore(myPos, cratePos, preferredOppositeDir)
+          if preferredOppositeDir and oppScore > 0.15 then
+            hasOppositeCandidate = true
+          end
+          local score = 75 - crateDist * 0.35 + (preferredOppositeDir and (oppScore * 120) or 0)
+          if score > bestScore then
+            bestScore = score
+            goalObj = crateModel
+            goalPos = cratePos
+          end
+        end
+
+        if droppedFolder then
+          local _, myBestMeleeScore = getBestMelee()
+          local _, myBestGunScore = getBestGun(false)
+          local scanned = 0
+          for _, item in ipairs(droppedFolder:GetChildren()) do
+            scanned = scanned + 1
+            if scanned > MAX_LOOT_SCAN_PER_TICK then break end
+            if not itemBlacklist[item] or itemBlacklist[item] < now then
+              local p = item:GetPivot().Position
+              if not isPositionNearForbiddenBorder(p) and math.abs(p.Y - myPos.Y) < 12 then
+                local d = (p - myPos).Magnitude
+                if d < 350 then
+                  local it = item:GetAttribute("ItemType")
+                  local tt = item:GetAttribute("ToolType")
+                  local prio = 0
+                  if it == "Food" and hunger < 75 then prio = 140
+                  elseif (item.Name == "Medkit" or item.Name == "Bandage") and not findTool("Medkit") then prio = 125
+                  elseif it == "Armor" and (ARMOR_RANK[item.Name] or 1) > myArmorRank then prio = 120
+                  elseif tt == "Gun" and not findTool(item.Name) and (GUN_RANK[item.Name] or 20) > myBestGunScore then prio = 115
+                  elseif tt == "Melee" and (MELEE_RANK[item.Name] or 20) > myBestMeleeScore then prio = 105
+                  elseif it == "Ammo" then prio = 70
+                  elseif it == "Resource" then prio = 55
+                  end
+                  if prio > 0 then
+                    local oppScore = getOppositeAlignmentScore(myPos, p, preferredOppositeDir)
+                    if preferredOppositeDir and oppScore > 0.15 then
+                      hasOppositeCandidate = true
+                    end
+                    local score = prio - d * 0.35 + (preferredOppositeDir and (oppScore * 120) or 0)
+                    if score > bestScore then
+                      bestScore = score
+                      goalObj = item
+                      goalPos = p
+                    end
                   end
                 end
               end
             end
           end
         end
+
+        -- Once an opposite-way target is picked, clear opposite lock so normal closest-target selection resumes cleanly
+        if goalObj and hasOppositeCandidate then
+          preferredOppositeDir = nil
+          oppositePreferenceUntil = 0
+        end
       end
 
       if not goalPos then
-        local angle = now * 0.5
-        goalPos = myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20
+        if preferredOppositeDir then
+          goalPos = myPos + preferredOppositeDir * 24
+        else
+          local angle = now * 0.5
+          goalPos = myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20
+        end
       end
     else
       local angle = now * 0.5
@@ -976,12 +1074,15 @@ task.spawn(function()
 
     if goalObj ~= currentTargetKey then
       currentTargetKey = goalObj
+      currentGoalPos = goalPos
       lastTargetDist = goalPos and (goalPos - myPos).Magnitude or 999
       lastProgressTime = now
       lastPathTime = 0
       targetStuckStart = 0
       stuckSince = 0
       detourQueue = {}
+    else
+      currentGoalPos = goalPos
     end
 
     if usingMed then
@@ -1006,13 +1107,7 @@ task.spawn(function()
         end
 
         if goalObj and (now - targetStuckStart) >= STUCK_CHANGE_TARGET_SECONDS then
-          itemBlacklist[goalObj] = now + BLACKLIST_DURATION_SECONDS
-          currentTargetKey = nil
-          currentWaypoints = {}
-          detourQueue = {}
-          stuckSince = 0
-          targetStuckStart = 0
-          lastAnchorPos = myPos
+          abandonAndBlacklistTarget(goalObj, currentGoalPos or goalPos, myPos, now)
           goalObj = nil
         elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
           hum.Jump = true
@@ -1051,13 +1146,11 @@ task.spawn(function()
           lastProgressTime = now
           targetStuckStart = 0
         elseif now - lastProgressTime >= STUCK_CHANGE_TARGET_SECONDS then
-          itemBlacklist[goalObj] = now + BLACKLIST_DURATION_SECONDS
-          currentTargetKey = nil
-          currentWaypoints = {}
-          targetStuckStart = 0
+          abandonAndBlacklistTarget(goalObj, currentGoalPos or goalPos, myPos, now)
+          goalObj = nil
         end
 
-        if currentTargetKey and (now - lastPathTime > 1.25 or #currentWaypoints == 0) then
+        if goalObj and currentTargetKey and (now - lastPathTime > 1.25 or #currentWaypoints == 0) then
           lastPathTime = now
           local path = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
           local ok = pcall(function() path:ComputeAsync(myPos, goalPos) end)
@@ -1082,10 +1175,10 @@ task.spawn(function()
           if (Vector3.new(safeWpPos.X - myPos.X, 0, safeWpPos.Z - myPos.Z)).Magnitude < 5 then
             currentWpIdx = currentWpIdx + 1
           end
-        else
+        elseif goalPos then
           hum:MoveTo(pushPointAwayFromBorder(goalPos, myPos))
         end
-      else
+      elseif goalPos then
         currentTargetKey = nil
         hum:MoveTo(pushPointAwayFromBorder(goalPos, myPos))
       end
