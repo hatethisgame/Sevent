@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry + Opposite Target Switch)
+-- Endless Night Solo Survivor (Standalone + Auto-Retry + Opposite Way on Failed Target)
 -- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
 
 local FULL_SOURCE = [=[
@@ -57,6 +57,7 @@ local KITE_SAFE_DIST = 20
 local OPEN_SPACE_MAX_EXIT_SECONDS = 4
 local STUCK_DETOUR_SECONDS = 1.5
 local STUCK_CHANGE_TARGET_SECONDS = 10.0
+local FAILED_PICKUP_WINDOW_SECONDS = 3.5
 local BLACKLIST_DURATION_SECONDS = 300 -- 5 minutes
 local DEATH_RETRY_DELAY_SECONDS = 5 -- Wait 5s after dying before pressing Play Again
 local DRONE_MAX_COOLDOWN_SECONDS = 60
@@ -672,11 +673,10 @@ local function getHpPercent(hum)
   return (hum.Health / maxHp) * 100
 end
 
-local function getOppositeAlignmentScore(myPos, targetPos, oppositeDir)
-  if not oppositeDir or oppositeDir.Magnitude < 0.05 then return 0 end
+local function getOppositeAlignment(myPos, targetPos, oppositeDir)
+  if not oppositeDir or oppositeDir.Magnitude < 0.05 then return -1 end
   local toTarget = Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z)
-  if toTarget.Magnitude < 0.1 then return 0 end
-  -- Dot product > 0 means in the opposite direction (~180 deg) from the failed target
+  if toTarget.Magnitude < 0.1 then return -1 end
   return toTarget.Unit:Dot(oppositeDir.Unit)
 end
 
@@ -694,12 +694,13 @@ local lastOutdoorSearchAt = 0
 local lastBlacklistCleanupAt = 0
 local itemBlacklist = {}
 local pickupAttemptCooldown = {}
+local pickupAttemptStartedAt = {}
 local exitingBuildingSince = 0
 local outdoorTargetSpot = nil
 local currentTargetKey = nil
 local currentGoalPos = nil
-local preferredOppositeDir = nil
-local oppositePreferenceUntil = 0
+local oppositeWayDir = nil
+local oppositeWalkUntil = 0
 local currentWaypoints = {}
 local currentWpIdx = 1
 local lastPathTime = 0
@@ -713,15 +714,17 @@ local detourQueue = {}
 local detourStepUntil = 0
 local detourSign = 1
 
-local function abandonAndBlacklistTarget(obj, pos, myPos, now)
+local function triggerFailedTargetOppositeWay(obj, pos, myPos, now)
   if obj then
     itemBlacklist[obj] = now + BLACKLIST_DURATION_SECONDS
+    pickupAttemptStartedAt[obj] = nil
   end
-  if pos and myPos then
-    local away = Vector3.new(myPos.X - pos.X, 0, myPos.Z - pos.Z)
+  local refPos = pos or currentGoalPos
+  if refPos and myPos then
+    local away = Vector3.new(myPos.X - refPos.X, 0, myPos.Z - refPos.Z)
     if away.Magnitude > 0.1 then
-      preferredOppositeDir = away.Unit
-      oppositePreferenceUntil = now + 12.0
+      oppositeWayDir = away.Unit
+      oppositeWalkUntil = now + 10.0
     end
   end
   currentTargetKey = nil
@@ -749,10 +752,15 @@ task.spawn(function()
           pickupAttemptCooldown[obj] = nil
         end
       end
+      for obj, t0 in pairs(pickupAttemptStartedAt) do
+        if not obj or not obj.Parent or (now - t0) > 15 then
+          pickupAttemptStartedAt[obj] = nil
+        end
+      end
     end
 
-    if now >= oppositePreferenceUntil then
-      preferredOppositeDir = nil
+    if now >= oppositeWalkUntil then
+      oppositeWayDir = nil
     end
 
     refreshForbiddenBorderPositions(now)
@@ -876,7 +884,7 @@ task.spawn(function()
       end
     end
 
-    -- 3. Auto-open crate & pick up loot
+    -- 3. Auto-open crate & pick up loot (track unsuccessful pickup attempts)
     local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
@@ -916,6 +924,13 @@ task.spawn(function()
                 shouldTake = true
               end
               if shouldTake then
+                if not pickupAttemptStartedAt[item] then
+                  pickupAttemptStartedAt[item] = now
+                elseif (now - pickupAttemptStartedAt[item]) >= FAILED_PICKUP_WINDOW_SECONDS then
+                  -- Item still present after repeated pickup attempts -> failed target, go opposite way
+                  local failPos = item:GetPivot().Position
+                  triggerFailedTargetOppositeWay(item, failPos, myPos, now)
+                end
                 pickupAttemptCooldown[item] = now + 1.5
                 pcall(function() PickUpItem:FireServer(item) end)
               end
@@ -925,7 +940,18 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement, Detour & Opposite Target Selection
+    -- Check if active target disappeared/became invalid before completion
+    if not isRemainingEvent and currentTargetKey and (not currentTargetKey.Parent or (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey))) then
+      local wasNearOrAttempted = (currentGoalPos and (currentGoalPos - myPos).Magnitude < 16) or (pickupAttemptStartedAt[currentTargetKey] ~= nil)
+      if wasNearOrAttempted then
+        triggerFailedTargetOppositeWay(nil, currentGoalPos, myPos, now)
+      else
+        currentTargetKey = nil
+        currentGoalPos = nil
+      end
+    end
+
+    -- 4. Movement, Detour & Opposite Way Target Selection (Choice A)
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       local crampedNow = isCrampedSpace(myPos, char)
@@ -992,18 +1018,25 @@ task.spawn(function()
 
       if not goalObj then
         local bestScore = -math.huge
-        local hasOppositeCandidate = false
+        local foundOppositeGoal = false
 
         if crateModel and cratePos and crateDist < 350 and math.abs(cratePos.Y - myPos.Y) < 16 then
-          local oppScore = getOppositeAlignmentScore(myPos, cratePos, preferredOppositeDir)
-          if preferredOppositeDir and oppScore > 0.15 then
-            hasOppositeCandidate = true
-          end
-          local score = 75 - crateDist * 0.35 + (preferredOppositeDir and (oppScore * 120) or 0)
-          if score > bestScore then
-            bestScore = score
-            goalObj = crateModel
-            goalPos = cratePos
+          local align = getOppositeAlignment(myPos, cratePos, oppositeWayDir)
+          if oppositeWayDir and align >= 0.15 then
+            foundOppositeGoal = true
+            local score = 150 + (align * 80) - crateDist * 0.35
+            if score > bestScore then
+              bestScore = score
+              goalObj = crateModel
+              goalPos = cratePos
+            end
+          elseif not oppositeWayDir then
+            local score = 75 - crateDist * 0.35
+            if score > bestScore then
+              bestScore = score
+              goalObj = crateModel
+              goalPos = cratePos
+            end
           end
         end
 
@@ -1031,15 +1064,22 @@ task.spawn(function()
                   elseif it == "Resource" then prio = 55
                   end
                   if prio > 0 then
-                    local oppScore = getOppositeAlignmentScore(myPos, p, preferredOppositeDir)
-                    if preferredOppositeDir and oppScore > 0.15 then
-                      hasOppositeCandidate = true
-                    end
-                    local score = prio - d * 0.35 + (preferredOppositeDir and (oppScore * 120) or 0)
-                    if score > bestScore then
-                      bestScore = score
-                      goalObj = item
-                      goalPos = p
+                    local align = getOppositeAlignment(myPos, p, oppositeWayDir)
+                    if oppositeWayDir and align >= 0.15 then
+                      foundOppositeGoal = true
+                      local score = prio + 80 + (align * 60) - d * 0.35
+                      if score > bestScore then
+                        bestScore = score
+                        goalObj = item
+                        goalPos = p
+                      end
+                    elseif not oppositeWayDir then
+                      local score = prio - d * 0.35
+                      if score > bestScore then
+                        bestScore = score
+                        goalObj = item
+                        goalPos = p
+                      end
                     end
                   end
                 end
@@ -1048,16 +1088,16 @@ task.spawn(function()
           end
         end
 
-        -- Once an opposite-way target is picked, clear opposite lock so normal closest-target selection resumes cleanly
-        if goalObj and hasOppositeCandidate then
-          preferredOppositeDir = nil
-          oppositePreferenceUntil = 0
+        if goalObj and foundOppositeGoal then
+          oppositeWayDir = nil
+          oppositeWalkUntil = 0
         end
       end
 
+      -- Choice A: If no valid target exists in the opposite way, walk toward the opposite way (180 deg) to explore
       if not goalPos then
-        if preferredOppositeDir then
-          goalPos = myPos + preferredOppositeDir * 24
+        if oppositeWayDir then
+          goalPos = myPos + oppositeWayDir * 24
         else
           local angle = now * 0.5
           goalPos = myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20
@@ -1107,7 +1147,7 @@ task.spawn(function()
         end
 
         if goalObj and (now - targetStuckStart) >= STUCK_CHANGE_TARGET_SECONDS then
-          abandonAndBlacklistTarget(goalObj, currentGoalPos or goalPos, myPos, now)
+          triggerFailedTargetOppositeWay(goalObj, currentGoalPos or goalPos, myPos, now)
           goalObj = nil
         elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
           hum.Jump = true
@@ -1146,7 +1186,7 @@ task.spawn(function()
           lastProgressTime = now
           targetStuckStart = 0
         elseif now - lastProgressTime >= STUCK_CHANGE_TARGET_SECONDS then
-          abandonAndBlacklistTarget(goalObj, currentGoalPos or goalPos, myPos, now)
+          triggerFailedTargetOppositeWay(goalObj, currentGoalPos or goalPos, myPos, now)
           goalObj = nil
         end
 
