@@ -1,1 +1,1 @@
-loadstring(HttpGet(""))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/hatethisgame/Sevent/refs/heads/main/Sprint_ver."))()
