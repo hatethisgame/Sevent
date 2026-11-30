@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Sprint Variant - Full Upgrade + Smart 0.8s Auto-Jump)
+-- Endless Night Solo Survivor (Sprint Variant - Full Upgrade + 0.8s Jump + 10-Stud Heal Interrupt)
 -- Standalone side-test version; main project continues using the loopws version.
 
 local FULL_SOURCE = [=[
@@ -71,6 +71,7 @@ local ARMOR_RANK = {
 
 local AUTO_JUMP_ENABLED = true
 local AUTO_JUMP_INTERVAL = 0.8
+local HEAL_DANGER_RADIUS = 10
 local SHOOT_RANGE = 50
 local MACHINE_GUN_CROWD_THRESHOLD = 5
 local KITE_SAFE_DIST = 22
@@ -730,6 +731,39 @@ local function isZombie(m)
   return true
 end
 
+local function hasZombieWithinRadius(myPos, radius)
+  local charsFolder = workspace:FindFirstChild("Characters")
+  if not charsFolder or not myPos then return false end
+  for _, m in ipairs(charsFolder:GetChildren()) do
+    if isZombie(m) then
+      local okPos, zPos = pcall(function() return m:GetPivot().Position end)
+      if okPos and typeof(zPos) == "Vector3" then
+        local flatDist = Vector3.new(myPos.X - zPos.X, 0, myPos.Z - zPos.Z).Magnitude
+        if flatDist <= radius then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local usingMed = false
+local healToken = 0
+
+local function cancelActiveHeal(med, endUse, char, hum)
+  healToken = healToken + 1
+  usingMed = false
+  if endUse then
+    pcall(function() endUse:FireServer(false) end)
+  end
+  if hum then
+    pcall(function() hum:UnequipTools() end)
+  elseif med and char and med.Parent == char then
+    pcall(function() med.Parent = lp.Backpack end)
+  end
+end
+
 local function hasToolNamed(name, char)
   if char and char:FindFirstChild(name) then return true end
   return lp.Backpack:FindFirstChild(name) ~= nil
@@ -990,7 +1024,6 @@ local function getOppositeAlignment(myPos, targetPos, oppositeDir)
   return toTarget.Unit:Dot(oppositeDir.Unit)
 end
 
-local usingMed = false
 local reloading = false
 local queuedRetry = false
 local diedAt = nil
@@ -1163,40 +1196,7 @@ task.spawn(function()
 
     setSprint(char, not usingMed, now, false)
 
-    -- 1. Heal rule
-    local hpPct = getHpPercent(hum)
-    if not usingMed and hpPct <= 60 and not char:GetAttribute("Downed") then
-      local med = nil
-      if hpPct < 40 then
-        med = findTool("Medkit") or findTool("Bandage")
-      else
-        med = findTool("Bandage") or findTool("Medkit")
-      end
-
-      if med then
-        usingMed = true
-        setSprint(char, false, now, true)
-        task.spawn(function()
-          pcall(function()
-            hum:EquipTool(med)
-            task.wait(0.05)
-            local beginUse = med:FindFirstChild("BeginUse")
-            local endUse = med:FindFirstChild("EndUse")
-            local stats = med:FindFirstChild("Stats")
-            local useTime = (stats and stats:GetAttribute("UseTime")) or 3
-            if beginUse and endUse then
-              beginUse:FireServer()
-              task.wait(useTime + 0.1)
-              if isAlive() then endUse:FireServer(true) end
-            end
-          end)
-          task.wait(0.05)
-          usingMed = false
-        end)
-      end
-    end
-
-    -- 2. Scan zombies, threat-weighted repulsion & best combat target
+    -- 1. Scan zombies first so heal logic knows if a zombie is within 10 studs
     local isRemainingEvent = isRemainingZombiesEventActive(now)
     local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 34
 
@@ -1254,6 +1254,85 @@ task.spawn(function()
     end
 
     local combatTarget = bestCombatZombie or nearestZombie
+    local zombieIn10Studs = nearestDist <= HEAL_DANGER_RADIUS
+
+    -- 2. Heal rule with 10-stud clear check & instant interrupt if a zombie enters 10 studs
+    if usingMed and (zombieIn10Studs or char:GetAttribute("Downed")) then
+      local equippedMed = char:FindFirstChildOfClass("Tool")
+      local endUseActive = equippedMed and equippedMed:FindFirstChild("EndUse")
+      cancelActiveHeal(equippedMed, endUseActive, char, hum)
+      setSprint(char, true, now, true)
+    end
+
+    local hpPct = getHpPercent(hum)
+    if not usingMed and not zombieIn10Studs and hpPct <= 60 and not char:GetAttribute("Downed") then
+      local med = nil
+      if hpPct < 40 then
+        med = findTool("Medkit") or findTool("Bandage")
+      else
+        med = findTool("Bandage") or findTool("Medkit")
+      end
+
+      if med then
+        usingMed = true
+        setSprint(char, false, now, true)
+        healToken = healToken + 1
+        local myHealToken = healToken
+        task.spawn(function()
+          local endUse = med:FindFirstChild("EndUse")
+          local interrupted = false
+          pcall(function()
+            hum:EquipTool(med)
+            task.wait(0.05)
+            if not isAlive() or healToken ~= myHealToken then
+              interrupted = true
+              return
+            end
+            local curHrp = char:FindFirstChild("HumanoidRootPart")
+            if curHrp and hasZombieWithinRadius(curHrp.Position, HEAL_DANGER_RADIUS) then
+              interrupted = true
+              return
+            end
+
+            local beginUse = med:FindFirstChild("BeginUse")
+            local stats = med:FindFirstChild("Stats")
+            local useTime = (stats and stats:GetAttribute("UseTime")) or 3
+            if beginUse and endUse then
+              beginUse:FireServer()
+              local deadline = os.clock() + useTime + 0.1
+              while os.clock() < deadline do
+                if not isAlive() or healToken ~= myHealToken then
+                  interrupted = true
+                  break
+                end
+                local c = getChar()
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                local r = c and c:FindFirstChild("HumanoidRootPart")
+                if not c or not h or h.Health <= 0 or c:GetAttribute("Downed")
+                  or (r and hasZombieWithinRadius(r.Position, HEAL_DANGER_RADIUS)) then
+                  interrupted = true
+                  break
+                end
+                task.wait(0.05)
+              end
+
+              if interrupted then
+                endUse:FireServer(false)
+                if h then h:UnequipTools() end
+              elseif isAlive() and healToken == myHealToken then
+                endUse:FireServer(true)
+              end
+            end
+          end)
+          if interrupted and endUse then
+            pcall(function() endUse:FireServer(false) end)
+          end
+          if healToken == myHealToken then
+            usingMed = false
+          end
+        end)
+      end
+    end
 
     -- Smart 0.8s Auto-Jump (only while moving on ground, outdoors/high-ceiling, and not tight-dodging/healing)
     if AUTO_JUMP_ENABLED
@@ -1719,7 +1798,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor - Sprint Full Upgrade + 0.8s Jump] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - Sprint Full + 0.8s Jump + 10-Stud Heal Interrupt] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
@@ -1727,5 +1806,5 @@ local fn, err = loadstring(FULL_SOURCE)
 if fn then
   fn()
 else
-  warn("[EndlessSurvivor - Sprint Full Upgrade] Load error:", err)
+  warn("[EndlessSurvivor - Sprint Full] Load error:", err)
 end
