@@ -1,5 +1,6 @@
--- Endless Night Solo Survivor (Standalone + Auto-Retry + 25-Stud Aura + Gas Mask + MG >= 5 + Bloater Blast Avoid)
--- Works via execute, live-reload, and auto-persists across VotePlayAgain teleports.
+-- Endless Night Solo Survivor (Project Main - loopws + Smart 0.8s Auto-Jump)
+-- Maintains forced Humanoid.WalkSpeed updates, independent 25-stud collecting aura,
+-- Bloater blast avoidance, smart kiting/detouring, threat-aware combat, and smart 0.8s bunny-hop.
 
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -7,6 +8,7 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
 
 local lp = Players.LocalPlayer
 while not lp do task.wait(0.1); lp = Players.LocalPlayer end
@@ -58,13 +60,23 @@ local MACHINE_GUN_TYPE = {
   ["Ray Gun"] = true,
 }
 
+local ZOMBIE_THREAT_WEIGHT = {
+  ["Bloater"] = 2.6,
+  ["Runner"] = 2.4,
+  ["Leaper"] = 2.3,
+  ["Spitter"] = 2.1,
+}
+
 local ARMOR_RANK = {
   ["Light Armor"] = 1, ["Medium Armor"] = 2, ["Heavy Armor"] = 3
 }
 
+local LOOP_WALKSPEED = 28
+local AUTO_JUMP_ENABLED = true
+local AUTO_JUMP_INTERVAL = 0.8
 local SHOOT_RANGE = 50
 local MACHINE_GUN_CROWD_THRESHOLD = 5
-local KITE_SAFE_DIST = 20
+local KITE_SAFE_DIST = 22
 local AURA_COLLECT_RADIUS = 25
 local BLOATER_AVOID_RADIUS = 20
 local BLOATER_AVOID_SECONDS = 3.0
@@ -81,37 +93,21 @@ local sharedPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight
 
 local function getChar() return lp.Character end
 
--- WalkSpeed management
-local walkSpeedValue = 32
-local loopWalkSpeedActive = true
-local loopWsPropConn = nil
-local boundHumanoid = nil
+-- loopws forced WalkSpeed maintainer
+local usingMed = false
+local loopwsEnabled = true
 
-local function applyWalkSpeed(hum)
-  if loopWalkSpeedActive and hum and hum.Parent and hum.Health > 0 then
-    if hum.WalkSpeed ~= walkSpeedValue then
-      hum.WalkSpeed = walkSpeedValue
+RunService.Heartbeat:Connect(function()
+  if not isAlive() or not loopwsEnabled then return end
+  local char = getChar()
+  local hum = char and char:FindFirstChildOfClass("Humanoid")
+  if hum and hum.Health > 0 and not char:GetAttribute("Downed") then
+    local targetSpeed = usingMed and math.min(LOOP_WALKSPEED, 18) or LOOP_WALKSPEED
+    if math.abs(hum.WalkSpeed - targetSpeed) > 0.25 then
+      hum.WalkSpeed = targetSpeed
     end
   end
-end
-
-local function bindWalkSpeedHumanoid(char)
-  if loopWsPropConn then
-    loopWsPropConn:Disconnect()
-    loopWsPropConn = nil
-  end
-  boundHumanoid = char and char:FindFirstChildOfClass("Humanoid")
-  if boundHumanoid then
-    applyWalkSpeed(boundHumanoid)
-    loopWsPropConn = boundHumanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-      if isAlive() and loopWalkSpeedActive then
-        applyWalkSpeed(boundHumanoid)
-      end
-    end)
-  end
-end
-
-bindWalkSpeedHumanoid(getChar())
+end)
 
 -- Detect UI timer freeze or explicit "remaining" HUD text (throttled scan)
 local cachedTimerLabel = nil
@@ -191,8 +187,8 @@ local function isRemainingZombiesEventActive(now)
 end
 
 -- Bloater explosion danger zones (stay > 20 studs away for 3s after death)
-local bloaterBlastZones = {} -- { pos = Vector3, expiresAt = number }
-local trackedBloaterLastPos = {} -- [Model] = Vector3
+local bloaterBlastZones = {}
+local trackedBloaterLastPos = {}
 
 local function isBloaterName(name)
   if type(name) ~= "string" then return false end
@@ -425,6 +421,13 @@ local function getWorldFilter(char)
   return sharedRayParams
 end
 
+local function hasLowCeilingAbove(myPos, char)
+  local params = getWorldFilter(char)
+  local origin = myPos + Vector3.new(0, 1.5, 0)
+  local ceilHit = workspace:Raycast(origin, Vector3.new(0, 8.5, 0), params)
+  return ceilHit ~= nil
+end
+
 local function isHittingWallAhead(myPos, lookDir, char)
   local flatDir = Vector3.new(lookDir.X, 0, lookDir.Z)
   if flatDir.Magnitude < 0.05 then return false, nil end
@@ -432,6 +435,51 @@ local function isHittingWallAhead(myPos, lookDir, char)
   local origin = myPos + Vector3.new(0, 1.5, 0)
   local hit = workspace:Raycast(origin, flatDir.Unit * 4.2, params)
   return hit ~= nil, hit
+end
+
+local function chooseSafeKiteDirection(myPos, rawDir, char, now, preferSign)
+  local params = getWorldFilter(char)
+  local origin = myPos + Vector3.new(0, 1.8, 0)
+  local baseFlat = Vector3.new(rawDir.X, 0, rawDir.Z)
+  if baseFlat.Magnitude < 0.05 then
+    baseFlat = Vector3.new(1, 0, 0)
+  else
+    baseFlat = baseFlat.Unit
+  end
+
+  local anglesDeg = { 0, 28, -28, 55, -55, 85, -85, 118, -118 }
+  if preferSign and preferSign < 0 then
+    anglesDeg = { 0, -28, 28, -55, 55, -85, 85, -118, 118 }
+  end
+
+  local bestDir = baseFlat
+  local bestScore = -math.huge
+
+  for _, deg in ipairs(anglesDeg) do
+    local rad = math.rad(deg)
+    local cosA, sinA = math.cos(rad), math.sin(rad)
+    local dir = Vector3.new(
+      baseFlat.X * cosA - baseFlat.Z * sinA,
+      0,
+      baseFlat.X * sinA + baseFlat.Z * cosA
+    ).Unit
+
+    local hit = workspace:Raycast(origin, dir * 18, params)
+    local clearDist = hit and (hit.Position - origin).Magnitude or 18
+    local probePos = myPos + dir * math.min(16, math.max(6, clearDist - 2))
+
+    local borderPenalty = isPositionNearForbiddenBorder(probePos) and 600 or 0
+    local blastPenalty = isNearBloaterBlast(probePos, now, 3) and 700 or 0
+    local alignBonus = math.max(0, dir:Dot(baseFlat)) * 12
+    local score = (clearDist * 2.2) + alignBonus - borderPenalty - blastPenalty
+
+    if score > bestScore then
+      bestScore = score
+      bestDir = dir
+    end
+  end
+
+  return bestDir
 end
 
 local function findTapToMoveDetour(myPos, destPos, char, preferSign, now)
@@ -914,7 +962,6 @@ local function getOppositeAlignment(myPos, targetPos, oppositeDir)
   return toTarget.Unit:Dot(oppositeDir.Unit)
 end
 
-local usingMed = false
 local reloading = false
 local queuedRetry = false
 local diedAt = nil
@@ -923,6 +970,7 @@ local lastShot = 0
 local shotCounter = 0
 local lastCrateFire = 0
 local lastVote = 0
+local lastAutoJumpAt = 0
 local lastOutdoorSearchAt = 0
 local lastBlacklistCleanupAt = 0
 local itemBlacklist = {}
@@ -1082,12 +1130,6 @@ task.spawn(function()
       continue
     end
 
-    if hum ~= boundHumanoid then
-      bindWalkSpeedHumanoid(char)
-    else
-      applyWalkSpeed(hum)
-    end
-
     -- 1. Heal rule
     local hpPct = getHpPercent(hum)
     if not usingMed and hpPct <= 60 and not char:GetAttribute("Downed") then
@@ -1120,13 +1162,14 @@ task.spawn(function()
       end
     end
 
-    -- 2. Scan zombies & Bloater explosion zones
+    -- 2. Scan zombies, threat-weighted repulsion & best combat target
     local isRemainingEvent = isRemainingZombiesEventActive(now)
-    local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 32
+    local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 34
 
     local myPos = hrp.Position
     local repulse = Vector3.zero
     local nearestZombie, nearestZombiePos, nearestDist = nil, nil, 999
+    local bestCombatZombie, bestCombatScore = nil, -math.huge
     local zombiesIn50 = 0
     local nearbyTargets = {}
     local charsFolder = workspace:FindFirstChild("Characters")
@@ -1137,7 +1180,7 @@ task.spawn(function()
         local flatBlast = Vector3.new(myPos.X - z.pos.X, 0, myPos.Z - z.pos.Z)
         local dBlast = flatBlast.Magnitude
         if dBlast < BLOATER_AVOID_RADIUS + 4 and dBlast > 0.05 then
-          repulse = repulse + flatBlast.Unit * (140 / math.max(1, dBlast))
+          repulse = repulse + flatBlast.Unit * (165 / math.max(1, dBlast))
         end
       end
     end
@@ -1149,23 +1192,48 @@ task.spawn(function()
           local diff = myPos - zPos
           local flat = Vector3.new(diff.X, 0, diff.Z)
           local d = flat.Magnitude
+          local threatMult = ZOMBIE_THREAT_WEIGHT[m.Name] or 1.0
+
           if d <= SHOOT_RANGE then
             zombiesIn50 = zombiesIn50 + 1
+            local combatScore = (120 - d * 1.4) + ((threatMult - 1.0) * 32) + (d < 14 and 25 or 0)
+            if combatScore > bestCombatScore then
+              bestCombatScore = combatScore
+              bestCombatZombie = m
+            end
           end
+
           if d < nearestDist then
             nearestDist = d
             nearestZombie = m
             nearestZombiePos = zPos
           end
           if d < 12 then table.insert(nearbyTargets, m) end
+
           if d < spacingRadius and d > 0.1 then
-            local weight = 1 / (d * d)
-            if m.Name == "Runner" or m.Name == "Spitter" or m.Name == "Bloater" or m.Name == "Leaper" then
-              weight = weight * 2.2
-            end
-            repulse = repulse + flat.Unit * weight * 90
+            local closeBoost = d < 14 and 1.45 or 1.0
+            local weight = (1 / (d * d)) * threatMult * closeBoost
+            repulse = repulse + flat.Unit * weight * 105
           end
         end
+      end
+    end
+
+    local combatTarget = bestCombatZombie or nearestZombie
+
+    -- Smart 0.8s Auto-Jump (only while moving on ground, outdoors/high-ceiling, and not tight-dodging/healing)
+    if AUTO_JUMP_ENABLED
+      and not usingMed
+      and not char:GetAttribute("Downed")
+      and (now - lastAutoJumpAt) >= AUTO_JUMP_INTERVAL then
+      local flatSpeed = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z).Magnitude
+      local isMoving = hum.MoveDirection.Magnitude > 0.1 or flatSpeed > 2.5
+      local onGround = hum.FloorMaterial ~= Enum.Material.Air
+      local nearBlast = isNearBloaterBlast(myPos, now, 3)
+      local ultraTightZombie = nearestDist < 11
+      if isMoving and onGround and not nearBlast and not ultraTightZombie and not hasLowCeilingAbove(myPos, char) then
+        lastAutoJumpAt = now
+        hum.Jump = true
       end
     end
 
@@ -1199,7 +1267,7 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement & Detour (Locked onto currentTargetKey until completed or failed)
+    -- 4. Movement, Kiting & Detour
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       local crampedNow = isCrampedSpace(myPos, char)
@@ -1230,18 +1298,20 @@ task.spawn(function()
       else
         local awayZombie = nearestZombiePos and (myPos - nearestZombiePos) or Vector3.new(1, 0, 0)
         local flatAway = Vector3.new(awayZombie.X, 0, awayZombie.Z)
-        goalPos = myPos + (flatAway.Magnitude > 0.1 and flatAway.Unit or Vector3.new(1, 0, 0)) * 22
+        local safeDir = chooseSafeKiteDirection(myPos, flatAway, char, now, detourSign)
+        goalPos = myPos + safeDir * 22
       end
     elseif isRemainingEvent and nearestZombie and nearestZombiePos then
       if nearestDist <= KITE_SAFE_DIST then
         local centerBias = Vector3.new(-myPos.X, 0, -myPos.Z)
         if centerBias.Magnitude > 250 then centerBias = centerBias.Unit * 0.7 else centerBias = Vector3.zero end
-        local moveDir = repulse + centerBias
-        if moveDir.Magnitude < 0.05 then
+        local rawDir = repulse + centerBias
+        if rawDir.Magnitude < 0.05 then
           local angle = now * 0.7
-          moveDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+          rawDir = Vector3.new(math.cos(angle), 0, math.sin(angle))
         end
-        goalPos = myPos + moveDir.Unit * 20
+        local safeDir = chooseSafeKiteDirection(myPos, rawDir, char, now, detourSign)
+        goalPos = myPos + safeDir * 22
       else
         local toZombie = nearestZombiePos - myPos
         local flatToZombie = Vector3.new(toZombie.X, 0, toZombie.Z)
@@ -1250,62 +1320,67 @@ task.spawn(function()
         end
       end
     elseif not isRemainingEvent then
-      if currentTargetKey
-        and currentTargetKey.Parent
-        and (not itemBlacklist[currentTargetKey] or itemBlacklist[currentTargetKey] < now)
-        and not (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey)) then
-        local pivPos = getItemPosition(currentTargetKey)
-        if pivPos and not isPositionNearForbiddenBorder(pivPos) and not isNearBloaterBlast(pivPos, now, 0) and (pivPos - myPos).Magnitude < 350 then
-          goalObj = currentTargetKey
-          goalPos = pivPos
-        end
-      end
-
-      if not goalObj then
-        local bestScore = -math.huge
-        local foundOppositeGoal = false
-
-        if crateModel and cratePos and crateDist < 350 and not isNearBloaterBlast(cratePos, now, 0) then
-          local align = getOppositeAlignment(myPos, cratePos, oppositeWayDir)
-          if oppositeWayDir and align >= 0.15 then
-            foundOppositeGoal = true
-            bestScore = 150 + (align * 80) - crateDist * 0.35
-            goalObj = crateModel
-            goalPos = cratePos
-          elseif not oppositeWayDir then
-            bestScore = 75 - crateDist * 0.35
-            goalObj = crateModel
-            goalPos = cratePos
+      if nearestZombie and nearestZombiePos and nearestDist <= 13 and repulse.Magnitude > 0.1 then
+        local safeDir = chooseSafeKiteDirection(myPos, repulse, char, now, detourSign)
+        goalPos = myPos + safeDir * 16
+      else
+        if currentTargetKey
+          and currentTargetKey.Parent
+          and (not itemBlacklist[currentTargetKey] or itemBlacklist[currentTargetKey] < now)
+          and not (currentTargetKey:IsA("Model") and isCrateOpenedOrUnavailable(currentTargetKey)) then
+          local pivPos = getItemPosition(currentTargetKey)
+          if pivPos and not isPositionNearForbiddenBorder(pivPos) and not isNearBloaterBlast(pivPos, now, 0) and (pivPos - myPos).Magnitude < 350 then
+            goalObj = currentTargetKey
+            goalPos = pivPos
           end
         end
 
-        if droppedFolder then
-          local scanned = 0
-          for _, item in ipairs(droppedFolder:GetChildren()) do
-            scanned = scanned + 1
-            if scanned > MAX_GOAL_SCAN_PER_TICK then break end
-            if not itemBlacklist[item] or itemBlacklist[item] < now then
-              local p = getItemPosition(item)
-              if p and not isPositionNearForbiddenBorder(p) and not isNearBloaterBlast(p, now, 0) then
-                local d = (p - myPos).Magnitude
-                if d < 350 then
-                  local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, char, ownMask)
-                  if prio > 0 then
-                    local align = getOppositeAlignment(myPos, p, oppositeWayDir)
-                    if oppositeWayDir and align >= 0.15 then
-                      foundOppositeGoal = true
-                      local score = prio + 80 + (align * 60) - d * 0.35
-                      if score > bestScore then
-                        bestScore = score
-                        goalObj = item
-                        goalPos = p
-                      end
-                    elseif not oppositeWayDir then
-                      local score = prio - d * 0.35
-                      if score > bestScore then
-                        bestScore = score
-                        goalObj = item
-                        goalPos = p
+        if not goalObj then
+          local bestScore = -math.huge
+          local foundOppositeGoal = false
+
+          if crateModel and cratePos and crateDist < 350 and not isNearBloaterBlast(cratePos, now, 0) then
+            local align = getOppositeAlignment(myPos, cratePos, oppositeWayDir)
+            if oppositeWayDir and align >= 0.15 then
+              foundOppositeGoal = true
+              bestScore = 150 + (align * 80) - crateDist * 0.35
+              goalObj = crateModel
+              goalPos = cratePos
+            elseif not oppositeWayDir then
+              bestScore = 75 - crateDist * 0.35
+              goalObj = crateModel
+              goalPos = cratePos
+            end
+          end
+
+          if droppedFolder then
+            local scanned = 0
+            for _, item in ipairs(droppedFolder:GetChildren()) do
+              scanned = scanned + 1
+              if scanned > MAX_GOAL_SCAN_PER_TICK then break end
+              if not itemBlacklist[item] or itemBlacklist[item] < now then
+                local p = getItemPosition(item)
+                if p and not isPositionNearForbiddenBorder(p) and not isNearBloaterBlast(p, now, 0) then
+                  local d = (p - myPos).Magnitude
+                  if d < 350 then
+                    local prio = getImportantItemPriority(item, hunger, myArmorRank, myBestMeleeScore, char, ownMask)
+                    if prio > 0 then
+                      local align = getOppositeAlignment(myPos, p, oppositeWayDir)
+                      if oppositeWayDir and align >= 0.15 then
+                        foundOppositeGoal = true
+                        local score = prio + 80 + (align * 60) - d * 0.35
+                        if score > bestScore then
+                          bestScore = score
+                          goalObj = item
+                          goalPos = p
+                        end
+                      elseif not oppositeWayDir then
+                        local score = prio - d * 0.35
+                        if score > bestScore then
+                          bestScore = score
+                          goalObj = item
+                          goalPos = p
+                        end
                       end
                     end
                   end
@@ -1313,32 +1388,34 @@ task.spawn(function()
               end
             end
           end
-        end
 
-        if goalObj and foundOppositeGoal then
-          oppositeWayDir = nil
-          oppositeWalkUntil = 0
-        end
-      end
-
-      if not goalPos then
-        if oppositeWayDir then
-          local rawOpp = myPos + oppositeWayDir * 24
-          local hitOpp = isHittingWallAhead(myPos, oppositeWayDir, char)
-          if hitOpp or isPositionNearForbiddenBorder(rawOpp) or isNearBloaterBlast(rawOpp, now, 2) then
-            local detours = findTapToMoveDetour(myPos, rawOpp, char, detourSign, now)
-            goalPos = detours[1] or sanitizeGoalPoint(rawOpp, myPos, now)
-          else
-            goalPos = sanitizeGoalPoint(rawOpp, myPos, now)
+          if goalObj and foundOppositeGoal then
+            oppositeWayDir = nil
+            oppositeWalkUntil = 0
           end
-        else
-          local angle = now * 0.5
-          goalPos = myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20
+        end
+
+        if not goalPos then
+          if oppositeWayDir then
+            local rawOpp = myPos + oppositeWayDir * 24
+            local hitOpp = isHittingWallAhead(myPos, oppositeWayDir, char)
+            if hitOpp or isPositionNearForbiddenBorder(rawOpp) or isNearBloaterBlast(rawOpp, now, 2) then
+              local detours = findTapToMoveDetour(myPos, rawOpp, char, detourSign, now)
+              goalPos = detours[1] or sanitizeGoalPoint(rawOpp, myPos, now)
+            else
+              goalPos = sanitizeGoalPoint(rawOpp, myPos, now)
+            end
+          else
+            local angle = now * 0.5
+            local wanderDir = chooseSafeKiteDirection(myPos, Vector3.new(math.cos(angle), 0, math.sin(angle)), char, now, detourSign)
+            goalPos = myPos + wanderDir * 20
+          end
         end
       end
     else
       local angle = now * 0.5
-      goalPos = myPos + Vector3.new(math.cos(angle), 0, math.sin(angle)) * 20
+      local wanderDir = chooseSafeKiteDirection(myPos, Vector3.new(math.cos(angle), 0, math.sin(angle)), char, now, detourSign)
+      goalPos = myPos + wanderDir * 20
     end
 
     if goalPos then
@@ -1384,6 +1461,7 @@ task.spawn(function()
           goalObj = nil
         elseif (now - stuckSince) >= STUCK_DETOUR_SECONDS then
           hum.Jump = true
+          lastAutoJumpAt = now
           detourSign = -detourSign
           detourQueue = findTapToMoveDetour(myPos, goalPos, char, detourSign, now)
           detourStepUntil = now + 1.35
@@ -1441,7 +1519,10 @@ task.spawn(function()
           hum:MoveTo(detourQueue[1])
         elseif #currentWaypoints > 0 and currentWpIdx <= #currentWaypoints then
           local wp = currentWaypoints[currentWpIdx]
-          if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+          if wp.Action == Enum.PathWaypointAction.Jump then
+            hum.Jump = true
+            lastAutoJumpAt = now
+          end
           local safeWpPos = sanitizeGoalPoint(wp.Position, myPos, now)
           hum:MoveTo(safeWpPos)
           if (Vector3.new(safeWpPos.X - myPos.X, 0, safeWpPos.Z - myPos.Z)).Magnitude < 5 then
@@ -1456,8 +1537,8 @@ task.spawn(function()
       end
     end
 
-    -- 5. Combat
-    if not usingMed and nearestZombie then
+    -- 5. Smart Combat (Threat-prioritized target, crowd MG switch, survival reload timing)
+    if not usingMed and combatTarget then
       local equippedGun = char:FindFirstChildOfClass("Tool")
       if equippedGun and equippedGun:GetAttribute("ToolType") ~= "Gun" then
         equippedGun = nil
@@ -1477,7 +1558,8 @@ task.spawn(function()
             reserve = lp.Ammo:GetAttribute(ammoType) or 0
           end
           local magLow = mag <= math.max(1, math.floor(maxMag * 0.2))
-          local needReload = (mag <= 0 or (magLow and nearestDist > 20)) and mag < maxMag and reserve > 0
+          local safeToProactiveReload = (nearestDist > 16) and not (isRemainingEvent and nearestDist <= KITE_SAFE_DIST + 4)
+          local needReload = (mag <= 0 or (magLow and safeToProactiveReload)) and mag < maxMag and reserve > 0
           if needReload and not reloading then
             reloading = true
             usedGun = true
@@ -1531,10 +1613,10 @@ task.spawn(function()
               if now - lastShot >= 60 / math.max(1, fireRate) then
                 local barrel = gun:FindFirstChild("Barrel")
                 local origin = (barrel and barrel:IsA("BasePart") and barrel.WorldPosition) or (myPos + Vector3.new(0, 1.5, 0))
-                local targetPart = nearestZombie:FindFirstChild("Head")
-                  or nearestZombie:FindFirstChild("Torso")
-                  or nearestZombie:FindFirstChild("UpperTorso")
-                  or nearestZombie.PrimaryPart
+                local targetPart = combatTarget:FindFirstChild("Head")
+                  or combatTarget:FindFirstChild("Torso")
+                  or combatTarget:FindFirstChild("UpperTorso")
+                  or combatTarget.PrimaryPart
 
                 if targetPart and targetPart:IsA("BasePart") then
                   local aimPos = targetPart.Position
@@ -1603,7 +1685,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - loopws Main + 0.8s Jump] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
@@ -1611,5 +1693,5 @@ local fn, err = loadstring(FULL_SOURCE)
 if fn then
   fn()
 else
-  warn("[EndlessSurvivor] Load error:", err)
+  warn("[EndlessSurvivor - loopws Main] Load error:", err)
 end
