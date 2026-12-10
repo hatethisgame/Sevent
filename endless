@@ -1,6 +1,6 @@
--- Endless Night Solo Survivor (Project Main - loopws + Auto-Join Solo Lobby + 0.8s Jump + 10-Stud Heal Interrupt)
--- Automatically finds an empty lobby (3 -> 2 -> 1), walks into its Hitbox, sets party size to 1 & starts,
--- then runs the full loopws survival script in-game.
+-- Endless Night Solo Survivor (Project Main - loopws + Lobby Walk + 0.8s Jump + 10-Stud Heal Interrupt)
+-- Walks to an available lobby hitbox (3 -> 2 -> 1) in the lobby place, prepares queue_on_teleport,
+-- and runs the full loopws survival script once in-game.
 
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -26,11 +26,13 @@ end
 local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_SCAN_ORDER = { "3", "2", "1" }
 local LOBBY_OCCUPIED_RADIUS = 9
+local LOBBY_START_REMOTE_NAME = nil -- Set exact RemoteEvent name under ReplicatedStorage.Remotes.Lobby when known
 
--- Auto-Join Solo Lobby when in Lobby Place
+-- Walk to empty solo lobby hitbox when in Lobby Place
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
-  local SetPartySize = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Lobby"):WaitForChild("SetPartySize")
+  local lobbyRemotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    and ReplicatedStorage.Remotes:FindFirstChild("Lobby")
 
   if type(queue_on_teleport) == "function" and getgenv().__ENDLESS_FULL_SOURCE then
     pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
@@ -66,11 +68,26 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil, nil
   end
 
-  print("[EndlessSurvivor - Lobby] Auto-joining empty solo lobby (3 -> 2 -> 1)...")
+  local function tryFireConfiguredLobbyRemote(lobbyName)
+    if not LOBBY_START_REMOTE_NAME or not lobbyRemotesFolder then return end
+    local remote = lobbyRemotesFolder:FindFirstChild(LOBBY_START_REMOTE_NAME, true)
+    if remote and remote:IsA("RemoteEvent") then
+      local lobbyNum = tonumber(lobbyName)
+      pcall(function()
+        if lobbyNum then
+          remote:FireServer(1, lobbyNum)
+        else
+          remote:FireServer(1)
+        end
+      end)
+    end
+  end
+
+  print("[EndlessSurvivor - Lobby] Looking for empty lobby (3 -> 2 -> 1)...")
 
   local targetName, targetHitbox = nil, nil
   local enteredSince = 0
-  local lastSetPartyFire = 0
+  local lastRemoteFire = 0
   local lastPathCalc = 0
   local waypoints = {}
   local wpIdx = 1
@@ -88,7 +105,6 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     local now = os.clock()
 
-    -- Re-validate target lobby
     if not targetHitbox or not targetHitbox.Parent or isLobbyOccupied(targetHitbox.Position)
       or (enteredSince == 0 and (now - targetAssignedAt) > 9) then
       targetName, targetHitbox = findAvailableLobby()
@@ -133,23 +149,14 @@ if game.PlaceId == LOBBY_PLACE_ID then
         hum:MoveTo(hbPos)
       end
     else
-      -- Inside Hitbox: stop moving and fire SetPartySize(1) + start
       hum:MoveTo(hrp.Position)
       if enteredSince == 0 then
         enteredSince = now
       end
 
-      if (now - enteredSince) >= 0.25 and (now - lastSetPartyFire) >= 0.8 then
-        lastSetPartyFire = now
-        local lobbyNum = tonumber(targetName)
-        pcall(function()
-          if lobbyNum then
-            SetPartySize:FireServer(1, lobbyNum)
-          else
-            SetPartySize:FireServer(1)
-          end
-        end)
-        pcall(function() SetPartySize:FireServer(1) end)
+      if LOBBY_START_REMOTE_NAME and (now - enteredSince) >= 0.25 and (now - lastRemoteFire) >= 1.0 then
+        lastRemoteFire = now
+        tryFireConfiguredLobbyRemote(targetName)
       end
     end
 
@@ -1892,7 +1899,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor - loopws Main + Auto-Join Lobby] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - loopws Main + Lobby Ready] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
