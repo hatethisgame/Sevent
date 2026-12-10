@@ -1,6 +1,6 @@
--- Endless Night Solo Survivor (Project Main - loopws + Lobby Walk + 0.8s Jump + 10-Stud Heal Interrupt)
--- Walks to an available lobby hitbox (3 -> 2 -> 1) in the lobby place, prepares queue_on_teleport,
--- and runs the full loopws survival script once in-game.
+-- Endless Night Solo Survivor (Project Main - loopws + Lobby Scan & SetPartySize + 0.8s Jump + 10-Stud Heal Interrupt)
+-- Scans workspace.Lobbies for an available lobby, walks into its Hitbox, fires SetPartySize(1),
+-- waits if all lobbies are occupied, and runs the full loopws survival script in-game.
 
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -24,26 +24,34 @@ local function isAlive()
 end
 
 local LOBBY_PLACE_ID = 80046280333935
-local LOBBY_SCAN_ORDER = { "3", "2", "1" }
 local LOBBY_OCCUPIED_RADIUS = 9
-local LOBBY_START_REMOTE_NAME = nil -- Set exact RemoteEvent name under ReplicatedStorage.Remotes.Lobby when known
 
--- Walk to empty solo lobby hitbox when in Lobby Place
+-- Lobby Auto-Join when in Lobby Place
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
-  local lobbyRemotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
-    and ReplicatedStorage.Remotes:FindFirstChild("Lobby")
+  local SetPartySize = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Lobby"):WaitForChild("SetPartySize")
 
   if type(queue_on_teleport) == "function" and getgenv().__ENDLESS_FULL_SOURCE then
     pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
   end
 
-  local function isLobbyOccupied(hitboxPos)
+  local function isLobbyOccupied(lobbyModel, hitbox)
+    if lobbyModel then
+      if lobbyModel:GetAttribute("Occupied") == true or lobbyModel:GetAttribute("InUse") == true or lobbyModel:GetAttribute("Active") == true then
+        return true
+      end
+      local countVal = lobbyModel:GetAttribute("Players") or lobbyModel:GetAttribute("PlayerCount") or lobbyModel:GetAttribute("PartySize")
+      if type(countVal) == "number" and countVal > 0 then
+        return true
+      end
+    end
+
+    local hbPos = hitbox:GetPivot().Position
     for _, plr in ipairs(Players:GetPlayers()) do
       if plr ~= lp and plr.Character then
         local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
         if hrp then
-          local flat = Vector3.new(hrp.Position.X - hitboxPos.X, 0, hrp.Position.Z - hitboxPos.Z)
+          local flat = Vector3.new(hrp.Position.X - hbPos.X, 0, hrp.Position.Z - hbPos.Z)
           if flat.Magnitude <= LOBBY_OCCUPIED_RADIUS then
             return true
           end
@@ -53,41 +61,45 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return false
   end
 
+  local function getLobbyHitbox(obj)
+    if not obj then return nil end
+    local hb = obj:FindFirstChild("Hitbox", true)
+    if hb and hb:IsA("BasePart") then return hb end
+    if obj:IsA("BasePart") then return obj end
+    return nil
+  end
+
   local function findAvailableLobby()
     local lobbiesFolder = workspace:FindFirstChild("Lobbies")
     if not lobbiesFolder then return nil, nil end
-    for _, name in ipairs(LOBBY_SCAN_ORDER) do
-      local lobbyModel = lobbiesFolder:FindFirstChild(name)
-      local hitbox = lobbyModel and lobbyModel:FindFirstChild("Hitbox")
-      if hitbox and hitbox:IsA("BasePart") then
-        if not isLobbyOccupied(hitbox.Position) then
-          return name, hitbox
-        end
+
+    local candidates = {}
+    for _, child in ipairs(lobbiesFolder:GetChildren()) do
+      local hb = getLobbyHitbox(child)
+      if hb then
+        table.insert(candidates, { model = child, hitbox = hb })
+      end
+    end
+
+    table.sort(candidates, function(a, b)
+      local na, nb = tonumber(a.model.Name), tonumber(b.model.Name)
+      if na and nb then return na > nb end
+      return tostring(a.model.Name) < tostring(b.model.Name)
+    end)
+
+    for _, entry in ipairs(candidates) do
+      if not isLobbyOccupied(entry.model, entry.hitbox) then
+        return entry.model, entry.hitbox
       end
     end
     return nil, nil
   end
 
-  local function tryFireConfiguredLobbyRemote(lobbyName)
-    if not LOBBY_START_REMOTE_NAME or not lobbyRemotesFolder then return end
-    local remote = lobbyRemotesFolder:FindFirstChild(LOBBY_START_REMOTE_NAME, true)
-    if remote and remote:IsA("RemoteEvent") then
-      local lobbyNum = tonumber(lobbyName)
-      pcall(function()
-        if lobbyNum then
-          remote:FireServer(1, lobbyNum)
-        else
-          remote:FireServer(1)
-        end
-      end)
-    end
-  end
+  print("[EndlessSurvivor - Lobby] Scanning lobbies & waiting for empty slot...")
 
-  print("[EndlessSurvivor - Lobby] Looking for empty lobby (3 -> 2 -> 1)...")
-
-  local targetName, targetHitbox = nil, nil
+  local targetLobby, targetHitbox = nil, nil
   local enteredSince = 0
-  local lastRemoteFire = 0
+  local lastFireAt = 0
   local lastPathCalc = 0
   local waypoints = {}
   local wpIdx = 1
@@ -105,23 +117,25 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     local now = os.clock()
 
-    if not targetHitbox or not targetHitbox.Parent or isLobbyOccupied(targetHitbox.Position)
-      or (enteredSince == 0 and (now - targetAssignedAt) > 9) then
-      targetName, targetHitbox = findAvailableLobby()
+    if not targetHitbox or not targetHitbox.Parent or isLobbyOccupied(targetLobby, targetHitbox)
+      or (enteredSince == 0 and (now - targetAssignedAt) > 10) then
+      targetLobby, targetHitbox = findAvailableLobby()
       targetAssignedAt = now
       enteredSince = 0
       waypoints = {}
       wpIdx = 1
       lastPathCalc = 0
       if not targetHitbox then
-        task.wait(0.4)
+        -- All rooms occupied: stay put and wait
+        hum:MoveTo(hrp.Position)
+        task.wait(0.5)
         continue
       end
     end
 
     local hbPos = targetHitbox.Position
     local flatDist = Vector3.new(hrp.Position.X - hbPos.X, 0, hrp.Position.Z - hbPos.Z).Magnitude
-    local withinBox = flatDist <= math.max(5.5, math.max(targetHitbox.Size.X, targetHitbox.Size.Z) * 0.6)
+    local withinBox = flatDist <= math.max(5.5, math.max(targetHitbox.Size.X, targetHitbox.Size.Z) * 0.65)
 
     if not withinBox then
       enteredSince = 0
@@ -154,9 +168,9 @@ if game.PlaceId == LOBBY_PLACE_ID then
         enteredSince = now
       end
 
-      if LOBBY_START_REMOTE_NAME and (now - enteredSince) >= 0.25 and (now - lastRemoteFire) >= 1.0 then
-        lastRemoteFire = now
-        tryFireConfiguredLobbyRemote(targetName)
+      if (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 0.9 then
+        lastFireAt = now
+        pcall(function() SetPartySize:FireServer(1) end)
       end
     end
 
@@ -1899,7 +1913,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor - loopws Main + Lobby Ready] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - loopws Main + Lobby Scan] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
