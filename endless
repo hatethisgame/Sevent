@@ -1,7 +1,4 @@
--- Endless Night Solo Survivor (Project Main - loopws + Lobby Scan & SetPartySize + 0.8s Jump + 10-Stud Heal Interrupt)
--- Scans workspace.Lobbies for an available lobby, walks into its Hitbox, fires SetPartySize(1),
--- waits if all lobbies are occupied, and runs the full loopws survival script in-game.
-
+-- Endless Night Solo Survivor (Project Main - loopws + BillboardGui Lobby Check + 0.8s Jump + 10-Stud Heal Interrupt)
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -13,7 +10,6 @@ local RunService = game:GetService("RunService")
 local lp = Players.LocalPlayer
 while not lp do task.wait(0.1); lp = Players.LocalPlayer end
 
--- Cleanly stop any previous instance
 getgenv().__ENDLESS_RUN_ID = (getgenv().__ENDLESS_RUN_ID or 0) + 1
 local MY_RUN_ID = getgenv().__ENDLESS_RUN_ID
 
@@ -25,11 +21,14 @@ end
 
 local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
+local LOBBY_TARGET_PARTY_SIZE = 1
+local LOBBY_PARTY_REMOTE_NAME = "SetPartySize" -- Change if game uses another remote name under Remotes.Lobby
+local LOBBY_START_REMOTE_NAME = nil -- Set exact start remote name under Remotes.Lobby if separate from SetPartySize
 
--- Lobby Auto-Join when in Lobby Place
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
-  local SetPartySize = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Lobby"):WaitForChild("SetPartySize")
+  local lobbyRemotes = ReplicatedStorage:FindFirstChild("Remotes")
+    and ReplicatedStorage.Remotes:FindFirstChild("Lobby")
 
   if type(queue_on_teleport) == "function" and getgenv().__ENDLESS_FULL_SOURCE then
     pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
@@ -40,9 +39,20 @@ if game.PlaceId == LOBBY_PLACE_ID then
       if lobbyModel:GetAttribute("Occupied") == true or lobbyModel:GetAttribute("InUse") == true or lobbyModel:GetAttribute("Active") == true then
         return true
       end
-      local countVal = lobbyModel:GetAttribute("Players") or lobbyModel:GetAttribute("PlayerCount") or lobbyModel:GetAttribute("PartySize")
-      if type(countVal) == "number" and countVal > 0 then
-        return true
+      local bb = lobbyModel:FindFirstChild("BillboardGui")
+      local countLbl = bb and bb:FindFirstChild("Count")
+      if countLbl and countLbl:IsA("TextLabel") then
+        local cur, maxP = tostring(countLbl.Text):match("(%d+)%s*/%s*(%d+)")
+        if cur and tonumber(cur) and tonumber(cur) > 0 then
+          return true
+        end
+      end
+      local statusLbl = bb and bb:FindFirstChild("Status")
+      if statusLbl and statusLbl:IsA("TextLabel") then
+        local st = tostring(statusLbl.Text):lower()
+        if st:find("start") or st:find("match") or st:find("full") or st:find("tele") then
+          return true
+        end
       end
     end
 
@@ -95,6 +105,36 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil, nil
   end
 
+  local function tryFireLobbyActions(lobbyModel)
+    if not lobbyRemotes then return end
+    local lobbyNum = tonumber(lobbyModel and lobbyModel.Name)
+    if LOBBY_PARTY_REMOTE_NAME then
+      local partyRemote = lobbyRemotes:FindFirstChild(LOBBY_PARTY_REMOTE_NAME, true)
+      if partyRemote and partyRemote:IsA("RemoteEvent") then
+        pcall(function()
+          if lobbyNum then
+            partyRemote:FireServer(LOBBY_TARGET_PARTY_SIZE, lobbyNum)
+          else
+            partyRemote:FireServer(LOBBY_TARGET_PARTY_SIZE)
+          end
+        end)
+        pcall(function() partyRemote:FireServer(LOBBY_TARGET_PARTY_SIZE) end)
+      end
+    end
+    if LOBBY_START_REMOTE_NAME then
+      local startRemote = lobbyRemotes:FindFirstChild(LOBBY_START_REMOTE_NAME, true)
+      if startRemote and startRemote:IsA("RemoteEvent") then
+        pcall(function()
+          if lobbyNum then
+            startRemote:FireServer(lobbyNum)
+          else
+            startRemote:FireServer()
+          end
+        end)
+      end
+    end
+  end
+
   print("[EndlessSurvivor - Lobby] Scanning lobbies & waiting for empty slot...")
 
   local targetLobby, targetHitbox = nil, nil
@@ -126,7 +166,6 @@ if game.PlaceId == LOBBY_PLACE_ID then
       wpIdx = 1
       lastPathCalc = 0
       if not targetHitbox then
-        -- All rooms occupied: stay put and wait
         hum:MoveTo(hrp.Position)
         task.wait(0.5)
         continue
@@ -170,7 +209,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
       if (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 0.9 then
         lastFireAt = now
-        pcall(function() SetPartySize:FireServer(1) end)
+        tryFireLobbyActions(targetLobby)
       end
     end
 
@@ -245,7 +284,6 @@ local sharedPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight
 
 local function getChar() return lp.Character end
 
--- loopws forced WalkSpeed maintainer
 local usingMed = false
 local healToken = 0
 local loopwsEnabled = true
@@ -262,7 +300,6 @@ RunService.Heartbeat:Connect(function()
   end
 end)
 
--- Detect UI timer freeze or explicit "remaining" HUD text (throttled scan)
 local cachedTimerLabel = nil
 local lastTimerText = nil
 local lastTimerChangeAt = os.clock()
@@ -339,7 +376,6 @@ local function isRemainingZombiesEventActive(now)
   return false
 end
 
--- Bloater explosion danger zones (stay > 20 studs away for 3s after death)
 local bloaterBlastZones = {}
 local trackedBloaterLastPos = {}
 
@@ -441,7 +477,6 @@ local function pushPointAwayFromBloaterBlasts(pt, myPos, now)
   return adjusted
 end
 
--- Cached border barrier positions (refreshed every 2.0s)
 local cachedBorderPositions = {}
 local lastBorderScanAt = 0
 
@@ -554,7 +589,6 @@ local function sanitizeGoalPoint(pt, myPos, now)
   return safe
 end
 
--- Reusable RaycastParams
 local sharedRayParams = RaycastParams.new()
 sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
 sharedRayParams.IgnoreWater = true
@@ -1199,7 +1233,6 @@ local function triggerFailedTargetOppositeWay(obj, pos, myPos, now)
   lastAnchorPos = myPos
 end
 
--- Dedicated 25-stud collecting aura thread (independent of main movement/combat loop)
 task.spawn(function()
   while isAlive() do
     local now = os.clock()
@@ -1265,7 +1298,6 @@ task.spawn(function()
 
     refreshForbiddenBorderPositions(now)
 
-    -- 0. Death / Healing Drone Cooldown / Auto-Retry (Solo)
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
     local isGameOver = workspace:GetAttribute("GameOver") == true
@@ -1313,7 +1345,6 @@ task.spawn(function()
       continue
     end
 
-    -- 1. Scan zombies first so heal logic knows if a zombie is within 10 studs
     local isRemainingEvent = isRemainingZombiesEventActive(now)
     local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 34
 
@@ -1373,7 +1404,6 @@ task.spawn(function()
     local combatTarget = bestCombatZombie or nearestZombie
     local zombieIn10Studs = nearestDist <= HEAL_DANGER_RADIUS
 
-    -- 2. Heal rule with 10-stud clear check & instant interrupt if a zombie enters 10 studs
     if usingMed and (zombieIn10Studs or char:GetAttribute("Downed")) then
       local equippedMed = char:FindFirstChildOfClass("Tool")
       local endUseActive = equippedMed and equippedMed:FindFirstChild("EndUse")
@@ -1449,7 +1479,6 @@ task.spawn(function()
       end
     end
 
-    -- Smart 0.8s Auto-Jump (only while moving on ground, outdoors/high-ceiling, and not tight-dodging/healing)
     if AUTO_JUMP_ENABLED
       and not usingMed
       and not char:GetAttribute("Downed")
@@ -1465,7 +1494,6 @@ task.spawn(function()
       end
     end
 
-    -- 3. Nearby Crate Opening & Current Target Validation
     local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
@@ -1495,7 +1523,6 @@ task.spawn(function()
       end
     end
 
-    -- 4. Movement, Kiting & Detour
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       local crampedNow = isCrampedSpace(myPos, char)
@@ -1765,7 +1792,6 @@ task.spawn(function()
       end
     end
 
-    -- 5. Smart Combat (Threat-prioritized target, crowd MG switch, survival reload timing)
     if not usingMed and combatTarget then
       local equippedGun = char:FindFirstChildOfClass("Tool")
       if equippedGun and equippedGun:GetAttribute("ToolType") ~= "Gun" then
@@ -1913,7 +1939,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor - loopws Main + Lobby Scan] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - loopws Main + BillboardGui Lobby] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
