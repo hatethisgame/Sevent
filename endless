@@ -1,6 +1,6 @@
--- Endless Night Solo Survivor (Project Main - loopws + Smart 0.8s Auto-Jump + 10-Stud Heal Interrupt)
--- Maintains forced Humanoid.WalkSpeed updates, independent 25-stud collecting aura,
--- Bloater blast avoidance, smart kiting/detouring, threat-aware combat, and 10-stud heal interrupt.
+-- Endless Night Solo Survivor (Project Main - loopws + Auto-Join Solo Lobby + 0.8s Jump + 10-Stud Heal Interrupt)
+-- Automatically finds an empty lobby (3 -> 2 -> 1), walks into its Hitbox, sets party size to 1 & starts,
+-- then runs the full loopws survival script in-game.
 
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -23,9 +23,139 @@ local function isAlive()
   return true
 end
 
--- Lobby guard: never join multiplayer lobbies automatically
-if game.PlaceId == 80046280333935 then
-  warn("[EndlessSurvivor] In Lobby. Start a solo Endless Night match to begin.")
+local LOBBY_PLACE_ID = 80046280333935
+local LOBBY_SCAN_ORDER = { "3", "2", "1" }
+local LOBBY_OCCUPIED_RADIUS = 9
+
+-- Auto-Join Solo Lobby when in Lobby Place
+if game.PlaceId == LOBBY_PLACE_ID then
+  local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
+  local SetPartySize = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Lobby"):WaitForChild("SetPartySize")
+
+  if type(queue_on_teleport) == "function" and getgenv().__ENDLESS_FULL_SOURCE then
+    pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
+  end
+
+  local function isLobbyOccupied(hitboxPos)
+    for _, plr in ipairs(Players:GetPlayers()) do
+      if plr ~= lp and plr.Character then
+        local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+        if hrp then
+          local flat = Vector3.new(hrp.Position.X - hitboxPos.X, 0, hrp.Position.Z - hitboxPos.Z)
+          if flat.Magnitude <= LOBBY_OCCUPIED_RADIUS then
+            return true
+          end
+        end
+      end
+    end
+    return false
+  end
+
+  local function findAvailableLobby()
+    local lobbiesFolder = workspace:FindFirstChild("Lobbies")
+    if not lobbiesFolder then return nil, nil end
+    for _, name in ipairs(LOBBY_SCAN_ORDER) do
+      local lobbyModel = lobbiesFolder:FindFirstChild(name)
+      local hitbox = lobbyModel and lobbyModel:FindFirstChild("Hitbox")
+      if hitbox and hitbox:IsA("BasePart") then
+        if not isLobbyOccupied(hitbox.Position) then
+          return name, hitbox
+        end
+      end
+    end
+    return nil, nil
+  end
+
+  print("[EndlessSurvivor - Lobby] Auto-joining empty solo lobby (3 -> 2 -> 1)...")
+
+  local targetName, targetHitbox = nil, nil
+  local enteredSince = 0
+  local lastSetPartyFire = 0
+  local lastPathCalc = 0
+  local waypoints = {}
+  local wpIdx = 1
+  local targetAssignedAt = 0
+
+  while isAlive() and game.PlaceId == LOBBY_PLACE_ID do
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+    if not (char and hum and hrp and hum.Health > 0) then
+      task.wait(0.25)
+      continue
+    end
+
+    local now = os.clock()
+
+    -- Re-validate target lobby
+    if not targetHitbox or not targetHitbox.Parent or isLobbyOccupied(targetHitbox.Position)
+      or (enteredSince == 0 and (now - targetAssignedAt) > 9) then
+      targetName, targetHitbox = findAvailableLobby()
+      targetAssignedAt = now
+      enteredSince = 0
+      waypoints = {}
+      wpIdx = 1
+      lastPathCalc = 0
+      if not targetHitbox then
+        task.wait(0.4)
+        continue
+      end
+    end
+
+    local hbPos = targetHitbox.Position
+    local flatDist = Vector3.new(hrp.Position.X - hbPos.X, 0, hrp.Position.Z - hbPos.Z).Magnitude
+    local withinBox = flatDist <= math.max(5.5, math.max(targetHitbox.Size.X, targetHitbox.Size.Z) * 0.6)
+
+    if not withinBox then
+      enteredSince = 0
+      if now - lastPathCalc >= 1.0 or #waypoints == 0 then
+        lastPathCalc = now
+        local ok = pcall(function() lobbyPath:ComputeAsync(hrp.Position, hbPos) end)
+        if ok and lobbyPath.Status == Enum.PathStatus.Success then
+          waypoints = lobbyPath:GetWaypoints()
+          wpIdx = 2
+        else
+          waypoints = {}
+        end
+      end
+
+      if #waypoints > 0 and wpIdx <= #waypoints then
+        local wp = waypoints[wpIdx]
+        if wp.Action == Enum.PathWaypointAction.Jump then
+          hum.Jump = true
+        end
+        hum:MoveTo(wp.Position)
+        if (Vector3.new(wp.Position.X - hrp.Position.X, 0, wp.Position.Z - hrp.Position.Z)).Magnitude < 4.5 then
+          wpIdx = wpIdx + 1
+        end
+      else
+        hum:MoveTo(hbPos)
+      end
+    else
+      -- Inside Hitbox: stop moving and fire SetPartySize(1) + start
+      hum:MoveTo(hrp.Position)
+      if enteredSince == 0 then
+        enteredSince = now
+      end
+
+      if (now - enteredSince) >= 0.25 and (now - lastSetPartyFire) >= 0.8 then
+        lastSetPartyFire = now
+        local lobbyNum = tonumber(targetName)
+        pcall(function()
+          if lobbyNum then
+            SetPartySize:FireServer(1, lobbyNum)
+          else
+            SetPartySize:FireServer(1)
+          end
+        end)
+        pcall(function() SetPartySize:FireServer(1) end)
+      end
+    end
+
+    task.wait(0.15)
+  end
+
   return
 end
 
@@ -1762,7 +1892,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor - loopws Main + 10-Stud Heal Interrupt] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - loopws Main + Auto-Join Lobby] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
