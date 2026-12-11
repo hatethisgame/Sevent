@@ -23,7 +23,7 @@ local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
 local LOBBY_TARGET_PARTY_SIZE = 1
 local LOBBY_PARTY_REMOTE_NAME = "SetPartySize" -- Change if game uses another remote name under Remotes.Lobby
-local LOBBY_START_REMOTE_NAME = nil -- Set exact start remote name under Remotes.Lobby if separate from SetPartySize
+local LOBBY_START_REMOTE_NAME = "StartGame" -- Change to exact start remote under Remotes.Lobby (or keep as fallback)
 
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
@@ -42,7 +42,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
       local bb = lobbyModel:FindFirstChild("BillboardGui")
       local countLbl = bb and bb:FindFirstChild("Count")
       if countLbl and countLbl:IsA("TextLabel") then
-        local cur, maxP = tostring(countLbl.Text):match("(%d+)%s*/%s*(%d+)")
+        local cur = tostring(countLbl.Text):match("(%d+)%s*/%s*(%d+)")
         if cur and tonumber(cur) and tonumber(cur) > 0 then
           return true
         end
@@ -93,7 +93,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     table.sort(candidates, function(a, b)
       local na, nb = tonumber(a.model.Name), tonumber(b.model.Name)
-      if na and nb then return na > nb end
+      if na and nb then return na < nb end
       return tostring(a.model.Name) < tostring(b.model.Name)
     end)
 
@@ -105,34 +105,66 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil, nil
   end
 
-  local function tryFireLobbyActions(lobbyModel)
-    if not lobbyRemotes then return end
+  local function fireRemoteFlexible(remote, lobbyNum, extraArg)
+    if not remote then return end
+    if remote:IsA("RemoteEvent") then
+      pcall(function()
+        if extraArg ~= nil and lobbyNum then
+          remote:FireServer(extraArg, lobbyNum)
+        elseif extraArg ~= nil then
+          remote:FireServer(extraArg)
+        elseif lobbyNum then
+          remote:FireServer(lobbyNum)
+        else
+          remote:FireServer()
+        end
+      end)
+    elseif remote:IsA("RemoteFunction") then
+      pcall(function()
+        if extraArg ~= nil and lobbyNum then
+          remote:InvokeServer(extraArg, lobbyNum)
+        elseif extraArg ~= nil then
+          remote:InvokeServer(extraArg)
+        elseif lobbyNum then
+          remote:InvokeServer(lobbyNum)
+        else
+          remote:InvokeServer()
+        end
+      end)
+    end
+  end
+
+  local function setPartySizeOneAndStart(lobbyModel)
+    if not lobbyRemotes then return false end
     local lobbyNum = tonumber(lobbyModel and lobbyModel.Name)
+
     if LOBBY_PARTY_REMOTE_NAME then
       local partyRemote = lobbyRemotes:FindFirstChild(LOBBY_PARTY_REMOTE_NAME, true)
-      if partyRemote and partyRemote:IsA("RemoteEvent") then
-        pcall(function()
-          if lobbyNum then
-            partyRemote:FireServer(LOBBY_TARGET_PARTY_SIZE, lobbyNum)
-          else
-            partyRemote:FireServer(LOBBY_TARGET_PARTY_SIZE)
-          end
-        end)
-        pcall(function() partyRemote:FireServer(LOBBY_TARGET_PARTY_SIZE) end)
-      end
+      fireRemoteFlexible(partyRemote, lobbyNum, LOBBY_TARGET_PARTY_SIZE)
     end
+
+    task.wait(0.25)
+
     if LOBBY_START_REMOTE_NAME then
       local startRemote = lobbyRemotes:FindFirstChild(LOBBY_START_REMOTE_NAME, true)
-      if startRemote and startRemote:IsA("RemoteEvent") then
-        pcall(function()
-          if lobbyNum then
-            startRemote:FireServer(lobbyNum)
-          else
-            startRemote:FireServer()
-          end
-        end)
+      if startRemote then
+        fireRemoteFlexible(startRemote, lobbyNum, nil)
+        return true
       end
     end
+
+    -- เผื่อเกมใช้ Remote เริ่มเกมที่ชื่อขึ้นต้นด้วย Start / Begin / Launch ใต้ Remotes.Lobby
+    for _, desc in ipairs(lobbyRemotes:GetDescendants()) do
+      if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
+        local lower = desc.Name:lower()
+        if lower:find("start") or lower:find("begin") or lower:find("launch") then
+          fireRemoteFlexible(desc, lobbyNum, nil)
+          return true
+        end
+      end
+    end
+
+    return false
   end
 
   print("[EndlessSurvivor - Lobby] Scanning lobbies & waiting for empty slot...")
@@ -144,6 +176,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
   local waypoints = {}
   local wpIdx = 1
   local targetAssignedAt = 0
+  local startSentForCurrent = false
 
   while isAlive() and game.PlaceId == LOBBY_PLACE_ID do
     local char = lp.Character
@@ -162,6 +195,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
       targetLobby, targetHitbox = findAvailableLobby()
       targetAssignedAt = now
       enteredSince = 0
+      startSentForCurrent = false
       waypoints = {}
       wpIdx = 1
       lastPathCalc = 0
@@ -207,9 +241,13 @@ if game.PlaceId == LOBBY_PLACE_ID then
         enteredSince = now
       end
 
-      if (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 0.9 then
+      if (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 1.0 and not startSentForCurrent then
         lastFireAt = now
-        tryFireLobbyActions(targetLobby)
+        if not isLobbyOccupied(targetLobby, targetHitbox) then
+          startSentForCurrent = setPartySizeOneAndStart(targetLobby)
+        else
+          targetLobby, targetHitbox = nil, nil
+        end
       end
     end
 
