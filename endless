@@ -1,4 +1,7 @@
--- Endless Night Solo Survivor (Project Main - loopws + BillboardGui Lobby Check + 0.8s Jump + 10-Stud Heal Interrupt)
+-- Endless Night Solo Survivor (Project Main - loopws + Smart 0.8s Auto-Jump + 10-Stud Heal Interrupt)
+-- Maintains forced Humanoid.WalkSpeed updates, independent 25-stud collecting aura,
+-- Bloater blast avoidance, smart kiting/detouring, threat-aware combat, and 10-stud heal interrupt.
+
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -10,6 +13,7 @@ local RunService = game:GetService("RunService")
 local lp = Players.LocalPlayer
 while not lp do task.wait(0.1); lp = Players.LocalPlayer end
 
+-- Cleanly stop any previous instance
 getgenv().__ENDLESS_RUN_ID = (getgenv().__ENDLESS_RUN_ID or 0) + 1
 local MY_RUN_ID = getgenv().__ENDLESS_RUN_ID
 
@@ -23,7 +27,7 @@ local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
 local LOBBY_TARGET_PARTY_SIZE = 1
 local LOBBY_PARTY_REMOTE_NAME = "SetPartySize" -- Change if game uses another remote name under Remotes.Lobby
-local LOBBY_START_REMOTE_NAME = "StartGame" -- Change to exact start remote under Remotes.Lobby (or keep as fallback)
+local LOBBY_START_REMOTE_NAME = "StartGame" -- Change to exact start remote under Remotes.Lobby if needed
 
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
@@ -105,14 +109,14 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil, nil
   end
 
-  local function fireRemoteFlexible(remote, lobbyNum, extraArg)
+  local function fireLobbyRemote(remote, lobbyNum, arg1)
     if not remote then return end
     if remote:IsA("RemoteEvent") then
       pcall(function()
-        if extraArg ~= nil and lobbyNum then
-          remote:FireServer(extraArg, lobbyNum)
-        elseif extraArg ~= nil then
-          remote:FireServer(extraArg)
+        if arg1 ~= nil and lobbyNum then
+          remote:FireServer(arg1, lobbyNum)
+        elseif arg1 ~= nil then
+          remote:FireServer(arg1)
         elseif lobbyNum then
           remote:FireServer(lobbyNum)
         else
@@ -121,10 +125,10 @@ if game.PlaceId == LOBBY_PLACE_ID then
       end)
     elseif remote:IsA("RemoteFunction") then
       pcall(function()
-        if extraArg ~= nil and lobbyNum then
-          remote:InvokeServer(extraArg, lobbyNum)
-        elseif extraArg ~= nil then
-          remote:InvokeServer(extraArg)
+        if arg1 ~= nil and lobbyNum then
+          remote:InvokeServer(arg1, lobbyNum)
+        elseif arg1 ~= nil then
+          remote:InvokeServer(arg1)
         elseif lobbyNum then
           remote:InvokeServer(lobbyNum)
         else
@@ -140,7 +144,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     if LOBBY_PARTY_REMOTE_NAME then
       local partyRemote = lobbyRemotes:FindFirstChild(LOBBY_PARTY_REMOTE_NAME, true)
-      fireRemoteFlexible(partyRemote, lobbyNum, LOBBY_TARGET_PARTY_SIZE)
+      fireLobbyRemote(partyRemote, lobbyNum, LOBBY_TARGET_PARTY_SIZE)
     end
 
     task.wait(0.25)
@@ -148,17 +152,16 @@ if game.PlaceId == LOBBY_PLACE_ID then
     if LOBBY_START_REMOTE_NAME then
       local startRemote = lobbyRemotes:FindFirstChild(LOBBY_START_REMOTE_NAME, true)
       if startRemote then
-        fireRemoteFlexible(startRemote, lobbyNum, nil)
+        fireLobbyRemote(startRemote, lobbyNum, nil)
         return true
       end
     end
 
-    -- เผื่อเกมใช้ Remote เริ่มเกมที่ชื่อขึ้นต้นด้วย Start / Begin / Launch ใต้ Remotes.Lobby
     for _, desc in ipairs(lobbyRemotes:GetDescendants()) do
       if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
         local lower = desc.Name:lower()
         if lower:find("start") or lower:find("begin") or lower:find("launch") then
-          fireRemoteFlexible(desc, lobbyNum, nil)
+          fireLobbyRemote(desc, lobbyNum, nil)
           return true
         end
       end
@@ -322,6 +325,7 @@ local sharedPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight
 
 local function getChar() return lp.Character end
 
+-- loopws forced WalkSpeed maintainer
 local usingMed = false
 local healToken = 0
 local loopwsEnabled = true
@@ -338,6 +342,7 @@ RunService.Heartbeat:Connect(function()
   end
 end)
 
+-- Detect UI timer freeze or explicit "remaining" HUD text (throttled scan)
 local cachedTimerLabel = nil
 local lastTimerText = nil
 local lastTimerChangeAt = os.clock()
@@ -414,6 +419,7 @@ local function isRemainingZombiesEventActive(now)
   return false
 end
 
+-- Bloater explosion danger zones (stay > 20 studs away for 3s after death)
 local bloaterBlastZones = {}
 local trackedBloaterLastPos = {}
 
@@ -515,6 +521,7 @@ local function pushPointAwayFromBloaterBlasts(pt, myPos, now)
   return adjusted
 end
 
+-- Cached border barrier positions (refreshed every 2.0s)
 local cachedBorderPositions = {}
 local lastBorderScanAt = 0
 
@@ -627,6 +634,7 @@ local function sanitizeGoalPoint(pt, myPos, now)
   return safe
 end
 
+-- Reusable RaycastParams
 local sharedRayParams = RaycastParams.new()
 sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
 sharedRayParams.IgnoreWater = true
@@ -1271,6 +1279,7 @@ local function triggerFailedTargetOppositeWay(obj, pos, myPos, now)
   lastAnchorPos = myPos
 end
 
+-- Dedicated 25-stud collecting aura thread (independent of main movement/combat loop)
 task.spawn(function()
   while isAlive() do
     local now = os.clock()
@@ -1336,6 +1345,7 @@ task.spawn(function()
 
     refreshForbiddenBorderPositions(now)
 
+    -- 0. Death / Healing Drone Cooldown / Auto-Retry (Solo)
     local char0 = getChar()
     local hum0 = char0 and char0:FindFirstChildOfClass("Humanoid")
     local isGameOver = workspace:GetAttribute("GameOver") == true
@@ -1383,6 +1393,7 @@ task.spawn(function()
       continue
     end
 
+    -- 1. Scan zombies first so heal logic knows if a zombie is within 10 studs
     local isRemainingEvent = isRemainingZombiesEventActive(now)
     local spacingRadius = isRemainingEvent and KITE_SAFE_DIST or 34
 
@@ -1442,6 +1453,7 @@ task.spawn(function()
     local combatTarget = bestCombatZombie or nearestZombie
     local zombieIn10Studs = nearestDist <= HEAL_DANGER_RADIUS
 
+    -- 2. Heal rule with 10-stud clear check & instant interrupt if a zombie enters 10 studs
     if usingMed and (zombieIn10Studs or char:GetAttribute("Downed")) then
       local equippedMed = char:FindFirstChildOfClass("Tool")
       local endUseActive = equippedMed and equippedMed:FindFirstChild("EndUse")
@@ -1517,6 +1529,7 @@ task.spawn(function()
       end
     end
 
+    -- Smart 0.8s Auto-Jump (only while moving on ground, outdoors/high-ceiling, and not tight-dodging/healing)
     if AUTO_JUMP_ENABLED
       and not usingMed
       and not char:GetAttribute("Downed")
@@ -1532,6 +1545,7 @@ task.spawn(function()
       end
     end
 
+    -- 3. Nearby Crate Opening & Current Target Validation
     local crateModel, cratePrompt, cratePos, crateDist = getCachedNearestCrate(itemBlacklist, now, myPos)
     local hunger = char:GetAttribute("Hunger") or 100
     local myArmorRank = ARMOR_RANK[char:GetAttribute("Armor") or ""] or 0
@@ -1561,6 +1575,7 @@ task.spawn(function()
       end
     end
 
+    -- 4. Movement, Kiting & Detour
     local shouldExitToOpenSpace = false
     if isRemainingEvent and nearestZombie and nearestDist > KITE_SAFE_DIST then
       local crampedNow = isCrampedSpace(myPos, char)
@@ -1830,6 +1845,7 @@ task.spawn(function()
       end
     end
 
+    -- 5. Smart Combat (Threat-prioritized target, crowd MG switch, survival reload timing)
     if not usingMed and combatTarget then
       local equippedGun = char:FindFirstChildOfClass("Tool")
       if equippedGun and equippedGun:GetAttribute("ToolType") ~= "Gun" then
@@ -1977,7 +1993,7 @@ task.spawn(function()
   end
 end)
 
-print("[EndlessSurvivor - loopws Main + BillboardGui Lobby] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
+print("[EndlessSurvivor - loopws Main + 10-Stud Heal Interrupt] Started (RunID " .. tostring(MY_RUN_ID) .. ")")
 ]=]
 
 getgenv().__ENDLESS_FULL_SOURCE = "getgenv().__ENDLESS_FULL_SOURCE = [===[" .. FULL_SOURCE .. "]===]\n" .. FULL_SOURCE
