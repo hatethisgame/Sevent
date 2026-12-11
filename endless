@@ -26,13 +26,13 @@ end
 local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
 local LOBBY_TARGET_PARTY_SIZE = 1
-local LOBBY_PARTY_REMOTE_NAME = "SetPartySize" -- Change if game uses another remote name under Remotes.Lobby
-local LOBBY_START_REMOTE_NAME = "StartGame" -- Change to exact start remote under Remotes.Lobby if needed
 
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
-  local lobbyRemotes = ReplicatedStorage:FindFirstChild("Remotes")
-    and ReplicatedStorage.Remotes:FindFirstChild("Lobby")
+  local remotesFolder = ReplicatedStorage:WaitForChild("Remotes")
+  local lobbyRemotes = remotesFolder:WaitForChild("Lobby")
+  local joinLobbyRF = lobbyRemotes:WaitForChild("JoinLobby")
+  local setPartySizeRF = lobbyRemotes:WaitForChild("SetPartySize")
 
   if type(queue_on_teleport) == "function" and getgenv().__ENDLESS_FULL_SOURCE then
     pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
@@ -83,22 +83,32 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil
   end
 
+  local function isAllowedLobbyRoom(roomModel)
+    if not roomModel then return false end
+    local num = tonumber(roomModel.Name)
+    return num == 1 or num == 2 or num == 3
+  end
+
   local function findAvailableLobby()
     local lobbiesFolder = workspace:FindFirstChild("Lobbies")
     if not lobbiesFolder then return nil, nil end
 
     local candidates = {}
     for _, child in ipairs(lobbiesFolder:GetChildren()) do
-      local hb = getLobbyHitbox(child)
-      if hb then
-        table.insert(candidates, { model = child, hitbox = hb })
+      if isAllowedLobbyRoom(child) then
+        local hb = getLobbyHitbox(child)
+        if hb then
+          table.insert(candidates, {
+            model = child,
+            hitbox = hb,
+            roomNum = tonumber(child.Name),
+          })
+        end
       end
     end
 
     table.sort(candidates, function(a, b)
-      local na, nb = tonumber(a.model.Name), tonumber(b.model.Name)
-      if na and nb then return na < nb end
-      return tostring(a.model.Name) < tostring(b.model.Name)
+      return (a.roomNum or 999) < (b.roomNum or 999)
     end)
 
     for _, entry in ipairs(candidates) do
@@ -109,77 +119,49 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil, nil
   end
 
-  local function fireLobbyRemote(remote, lobbyNum, arg1)
-    if not remote then return end
-    if remote:IsA("RemoteEvent") then
-      pcall(function()
-        if arg1 ~= nil and lobbyNum then
-          remote:FireServer(arg1, lobbyNum)
-        elseif arg1 ~= nil then
-          remote:FireServer(arg1)
-        elseif lobbyNum then
-          remote:FireServer(lobbyNum)
-        else
-          remote:FireServer()
-        end
-      end)
-    elseif remote:IsA("RemoteFunction") then
-      pcall(function()
-        if arg1 ~= nil and lobbyNum then
-          remote:InvokeServer(arg1, lobbyNum)
-        elseif arg1 ~= nil then
-          remote:InvokeServer(arg1)
-        elseif lobbyNum then
-          remote:InvokeServer(lobbyNum)
-        else
-          remote:InvokeServer()
-        end
-      end)
-    end
-  end
+  local function joinAndSetSolo(lobbyModel)
+    if not lobbyModel then return false end
+    local lobbyId = tostring(lobbyModel.Name)
 
-  local function setPartySizeOneAndStart(lobbyModel)
-    if not lobbyRemotes then return false end
-    local lobbyNum = tonumber(lobbyModel and lobbyModel.Name)
-
-    if LOBBY_PARTY_REMOTE_NAME then
-      local partyRemote = lobbyRemotes:FindFirstChild(LOBBY_PARTY_REMOTE_NAME, true)
-      fireLobbyRemote(partyRemote, lobbyNum, LOBBY_TARGET_PARTY_SIZE)
-    end
-
-    task.wait(0.25)
-
-    if LOBBY_START_REMOTE_NAME then
-      local startRemote = lobbyRemotes:FindFirstChild(LOBBY_START_REMOTE_NAME, true)
-      if startRemote then
-        fireLobbyRemote(startRemote, lobbyNum, nil)
+    local okJoin, joinedRes = pcall(function()
+      if joinLobbyRF:IsA("RemoteFunction") then
+        return joinLobbyRF:InvokeServer(lobbyId)
+      elseif joinLobbyRF:IsA("RemoteEvent") then
+        joinLobbyRF:FireServer(lobbyId)
         return true
       end
+      return false
+    end)
+
+    if not okJoin or joinedRes == false then
+      return false
     end
 
-    for _, desc in ipairs(lobbyRemotes:GetDescendants()) do
-      if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
-        local lower = desc.Name:lower()
-        if lower:find("start") or lower:find("begin") or lower:find("launch") then
-          fireLobbyRemote(desc, lobbyNum, nil)
-          return true
-        end
+    task.wait(0.2)
+
+    local okSize, sizeRes = pcall(function()
+      if setPartySizeRF:IsA("RemoteFunction") then
+        return setPartySizeRF:InvokeServer(LOBBY_TARGET_PARTY_SIZE)
+      elseif setPartySizeRF:IsA("RemoteEvent") then
+        setPartySizeRF:FireServer(LOBBY_TARGET_PARTY_SIZE)
+        return true
       end
-    end
+      return false
+    end)
 
-    return false
+    return okSize and (sizeRes ~= false)
   end
 
-  print("[EndlessSurvivor - Lobby] Scanning lobbies & waiting for empty slot...")
+  print("[EndlessSurvivor - Lobby] Scanning lobbies 1-3 & waiting for empty slot...")
 
   local targetLobby, targetHitbox = nil, nil
   local enteredSince = 0
-  local lastFireAt = 0
+  local lastActionAt = 0
   local lastPathCalc = 0
   local waypoints = {}
   local wpIdx = 1
   local targetAssignedAt = 0
-  local startSentForCurrent = false
+  local configuredForCurrent = false
 
   while isAlive() and game.PlaceId == LOBBY_PLACE_ID do
     local char = lp.Character
@@ -198,7 +180,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
       targetLobby, targetHitbox = findAvailableLobby()
       targetAssignedAt = now
       enteredSince = 0
-      startSentForCurrent = false
+      configuredForCurrent = false
       waypoints = {}
       wpIdx = 1
       lastPathCalc = 0
@@ -244,10 +226,15 @@ if game.PlaceId == LOBBY_PLACE_ID then
         enteredSince = now
       end
 
-      if (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 1.0 and not startSentForCurrent then
-        lastFireAt = now
+      if (now - enteredSince) >= 0.25 and (now - lastActionAt) >= 1.5 and not configuredForCurrent then
+        lastActionAt = now
         if not isLobbyOccupied(targetLobby, targetHitbox) then
-          startSentForCurrent = setPartySizeOneAndStart(targetLobby)
+          local okDone = joinAndSetSolo(targetLobby)
+          if okDone then
+            configuredForCurrent = true
+          else
+            targetLobby, targetHitbox = nil, nil
+          end
         else
           targetLobby, targetHitbox = nil, nil
         end
