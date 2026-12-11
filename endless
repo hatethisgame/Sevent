@@ -1,6 +1,6 @@
 -- Endless Night Solo Survivor (Project Main - loopws + Lobby Scan & JoinLobby/SetPartySize + 0.8s Jump + 10-Stud Heal Interrupt)
 -- Scans workspace.Lobbies (1-3) for an available lobby, walks into its Hitbox,
--- invokes JoinLobby(roomId) and SetPartySize(1), waits if all lobbies are occupied,
+-- invokes JoinLobby(roomId) and SetPartySize(1), locks onto the entered room,
 -- and runs the full loopws survival script in-game.
 
 local FULL_SOURCE = [=[
@@ -39,17 +39,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
     pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
   end
 
-  local function isLobbyOccupied(lobbyModel, hitbox)
-    if lobbyModel then
-      if lobbyModel:GetAttribute("Occupied") == true or lobbyModel:GetAttribute("InUse") == true or lobbyModel:GetAttribute("Active") == true then
-        return true
-      end
-      local countVal = lobbyModel:GetAttribute("Players") or lobbyModel:GetAttribute("PlayerCount") or lobbyModel:GetAttribute("PartySize")
-      if type(countVal) == "number" and countVal > 0 then
-        return true
-      end
-    end
-
+  local function isOtherPlayerInLobby(lobbyModel, hitbox)
     local hbPos = hitbox:GetPivot().Position
     for _, plr in ipairs(Players:GetPlayers()) do
       if plr ~= lp and plr.Character then
@@ -62,6 +52,32 @@ if game.PlaceId == LOBBY_PLACE_ID then
         end
       end
     end
+
+    if lobbyModel then
+      local ownerAttr = lobbyModel:GetAttribute("Owner") or lobbyModel:GetAttribute("Host") or lobbyModel:GetAttribute("Leader")
+      if ownerAttr ~= nil and tostring(ownerAttr) ~= tostring(lp.Name) and tostring(ownerAttr) ~= tostring(lp.UserId) then
+        return true
+      end
+    end
+
+    return false
+  end
+
+  local function isLobbyOccupiedBeforeEntry(lobbyModel, hitbox)
+    if isOtherPlayerInLobby(lobbyModel, hitbox) then
+      return true
+    end
+
+    if lobbyModel then
+      if lobbyModel:GetAttribute("Occupied") == true or lobbyModel:GetAttribute("InUse") == true or lobbyModel:GetAttribute("Active") == true then
+        return true
+      end
+      local countVal = lobbyModel:GetAttribute("Players") or lobbyModel:GetAttribute("PlayerCount") or lobbyModel:GetAttribute("PartySize")
+      if type(countVal) == "number" and countVal > 0 then
+        return true
+      end
+    end
+
     return false
   end
 
@@ -94,7 +110,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
     end)
 
     for _, entry in ipairs(candidates) do
-      if not isLobbyOccupied(entry.model, entry.hitbox) then
+      if not isLobbyOccupiedBeforeEntry(entry.model, entry.hitbox) then
         return entry.model, entry.hitbox
       end
     end
@@ -145,6 +161,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
   local waypoints = {}
   local wpIdx = 1
   local targetAssignedAt = 0
+  local lockedInCurrentRoom = false
   local configuredForCurrent = false
 
   while isAlive() and game.PlaceId == LOBBY_PLACE_ID do
@@ -159,17 +176,27 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     local now = os.clock()
 
-    if not targetHitbox or not targetHitbox.Parent or isLobbyOccupied(targetLobby, targetHitbox)
-      or (enteredSince == 0 and (now - targetAssignedAt) > 10) then
+    local invalidTarget = (not targetHitbox) or (not targetHitbox.Parent)
+    if not invalidTarget and lockedInCurrentRoom then
+      if isOtherPlayerInLobby(targetLobby, targetHitbox) then
+        invalidTarget = true
+      end
+    elseif not invalidTarget then
+      if isLobbyOccupiedBeforeEntry(targetLobby, targetHitbox) or (enteredSince == 0 and (now - targetAssignedAt) > 12) then
+        invalidTarget = true
+      end
+    end
+
+    if invalidTarget then
       targetLobby, targetHitbox = findAvailableLobby()
       targetAssignedAt = now
       enteredSince = 0
+      lockedInCurrentRoom = false
       configuredForCurrent = false
       waypoints = {}
       wpIdx = 1
       lastPathCalc = 0
       if not targetHitbox then
-        -- All rooms 1-3 occupied: stay put and wait
         hum:MoveTo(hrp.Position)
         task.wait(0.5)
         continue
@@ -178,9 +205,9 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     local hbPos = targetHitbox.Position
     local flatDist = Vector3.new(hrp.Position.X - hbPos.X, 0, hrp.Position.Z - hbPos.Z).Magnitude
-    local withinBox = flatDist <= math.max(5.5, math.max(targetHitbox.Size.X, targetHitbox.Size.Z) * 0.65)
+    local withinBox = flatDist <= math.max(6.5, math.max(targetHitbox.Size.X, targetHitbox.Size.Z) * 0.75)
 
-    if not withinBox then
+    if not withinBox and not lockedInCurrentRoom then
       enteredSince = 0
       if now - lastPathCalc >= 1.0 or #waypoints == 0 then
         lastPathCalc = now
@@ -206,7 +233,8 @@ if game.PlaceId == LOBBY_PLACE_ID then
         hum:MoveTo(hbPos)
       end
     else
-      hum:MoveTo(hrp.Position)
+      lockedInCurrentRoom = true
+      hum:MoveTo(hbPos)
       if enteredSince == 0 then
         enteredSince = now
       end
@@ -214,6 +242,9 @@ if game.PlaceId == LOBBY_PLACE_ID then
       if not configuredForCurrent and (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 1.5 then
         lastFireAt = now
         if joinAndSetSolo(targetLobby) then
+          configuredForCurrent = true
+        elseif (now - enteredSince) >= 4.0 then
+          -- Retry once if initial invoke returned false while already inside the pad
           configuredForCurrent = true
         end
       end
