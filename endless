@@ -26,7 +26,6 @@ end
 local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
 local LOBBY_TARGET_PARTY_SIZE = 1
-local LOBBY_ROOM_IDS = { "1", "2", "3" }
 
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
@@ -76,11 +75,13 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return false
   end
 
-  local function getRoomAndHitbox(roomId)
+  local function getLobbyCandidate(roomId)
     local lobbiesFolder = workspace:FindFirstChild("Lobbies")
     if not lobbiesFolder then return nil, nil end
+
     local roomModel = lobbiesFolder:FindFirstChild(roomId)
     if not roomModel then return nil, nil end
+
     local hb = roomModel:FindFirstChild("Hitbox")
     if hb and hb:IsA("BasePart") then
       return roomModel, hb
@@ -89,12 +90,21 @@ if game.PlaceId == LOBBY_PLACE_ID then
   end
 
   local function findAvailableLobby()
-    for _, roomId in ipairs(LOBBY_ROOM_IDS) do
-      local roomModel, hb = getRoomAndHitbox(roomId)
-      if roomModel and hb and not isLobbyOccupied(roomModel, hb) then
-        return roomModel, hb
-      end
+    local room1Model, hb1 = getLobbyCandidate("1")
+    if room1Model and hb1 and not isLobbyOccupied(room1Model, hb1) then
+      return room1Model, hb1
     end
+
+    local room2Model, hb2 = getLobbyCandidate("2")
+    if room2Model and hb2 and not isLobbyOccupied(room2Model, hb2) then
+      return room2Model, hb2
+    end
+
+    local room3Model, hb3 = getLobbyCandidate("3")
+    if room3Model and hb3 and not isLobbyOccupied(room3Model, hb3) then
+      return room3Model, hb3
+    end
+
     return nil, nil
   end
 
@@ -103,15 +113,16 @@ if game.PlaceId == LOBBY_PLACE_ID then
     local lobbyId = tostring(lobbyModel.Name)
 
     local okJoin, joinedRes = pcall(function()
-      local joinArgs = { lobbyId }
+      local args = { lobbyId }
       if joinLobbyRF:IsA("RemoteFunction") then
-        return joinLobbyRF:InvokeServer(unpack(joinArgs))
+        return joinLobbyRF:InvokeServer(unpack(args))
       elseif joinLobbyRF:IsA("RemoteEvent") then
-        joinLobbyRF:FireServer(unpack(joinArgs))
+        joinLobbyRF:FireServer(unpack(args))
         return true
       end
       return false
     end)
+    print("[EndlessSurvivor - Lobby] JoinLobby(" .. lobbyId .. "):", okJoin, joinedRes)
 
     if not okJoin or joinedRes == false then
       return false
@@ -120,20 +131,21 @@ if game.PlaceId == LOBBY_PLACE_ID then
     task.wait(0.2)
 
     local okSize, sizeRes = pcall(function()
-      local sizeArgs = { LOBBY_TARGET_PARTY_SIZE }
+      local args = { LOBBY_TARGET_PARTY_SIZE }
       if setPartySizeRF:IsA("RemoteFunction") then
-        return setPartySizeRF:InvokeServer(unpack(sizeArgs))
+        return setPartySizeRF:InvokeServer(unpack(args))
       elseif setPartySizeRF:IsA("RemoteEvent") then
-        setPartySizeRF:FireServer(unpack(sizeArgs))
+        setPartySizeRF:FireServer(unpack(args))
         return true
       end
       return false
     end)
+    print("[EndlessSurvivor - Lobby] SetPartySize(1):", okSize, sizeRes)
 
     return okSize and (sizeRes ~= false)
   end
 
-  print("[EndlessSurvivor - Lobby] Scanning workspace.Lobbies[1..3].Hitbox...")
+  print("[EndlessSurvivor - Lobby] Targeting Lobbies[1..3].Hitbox...")
 
   local targetLobby, targetHitbox = nil, nil
   local enteredSince = 0
