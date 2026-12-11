@@ -1,8 +1,4 @@
--- Endless Night Solo Survivor (Project Main - loopws + Lobby Scan & JoinLobby/SetPartySize + 0.8s Jump + 10-Stud Heal Interrupt)
--- Scans workspace.Lobbies (1-3) for an available lobby, walks into its Hitbox,
--- invokes JoinLobby(roomId) and SetPartySize(1), locks onto the entered room,
--- and runs the full loopws survival script in-game.
-
+-- Endless Night Solo Survivor (Project Main - loopws + Lobby Auto-Detect/Join & SetPartySize(1))
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -39,12 +35,35 @@ if game.PlaceId == LOBBY_PLACE_ID then
     pcall(function() queue_on_teleport(getgenv().__ENDLESS_FULL_SOURCE) end)
   end
 
+  local function getLobbyHitbox(obj)
+    if not obj then return nil end
+    local hb = obj:FindFirstChild("Hitbox", true)
+    if hb and hb:IsA("BasePart") then return hb end
+    if obj:IsA("BasePart") then return obj end
+    return nil
+  end
+
+  local function isPositionInsideHitbox(pos, hitbox, extraMargin)
+    if not pos or not hitbox then return false end
+    local margin = extraMargin or 2.5
+    local rel = hitbox.CFrame:PointToObjectSpace(pos)
+    local half = hitbox.Size * 0.5
+    if math.abs(rel.X) <= (half.X + margin) and math.abs(rel.Z) <= (half.Z + margin) and math.abs(rel.Y) <= (half.Y + 8) then
+      return true
+    end
+    local flatDist = Vector3.new(pos.X - hitbox.Position.X, 0, pos.Z - hitbox.Position.Z).Magnitude
+    return flatDist <= math.max(6.5, math.max(hitbox.Size.X, hitbox.Size.Z) * 0.75)
+  end
+
   local function isOtherPlayerInLobby(lobbyModel, hitbox)
     local hbPos = hitbox:GetPivot().Position
     for _, plr in ipairs(Players:GetPlayers()) do
       if plr ~= lp and plr.Character then
         local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
         if hrp then
+          if isPositionInsideHitbox(hrp.Position, hitbox, 1.5) then
+            return true
+          end
           local flat = Vector3.new(hrp.Position.X - hbPos.X, 0, hrp.Position.Z - hbPos.Z)
           if flat.Magnitude <= LOBBY_OCCUPIED_RADIUS then
             return true
@@ -55,12 +74,28 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     if lobbyModel then
       local ownerAttr = lobbyModel:GetAttribute("Owner") or lobbyModel:GetAttribute("Host") or lobbyModel:GetAttribute("Leader")
-      if ownerAttr ~= nil and tostring(ownerAttr) ~= tostring(lp.Name) and tostring(ownerAttr) ~= tostring(lp.UserId) then
+      if ownerAttr ~= nil and tostring(ownerAttr) ~= "" and tostring(ownerAttr) ~= tostring(lp.Name) and tostring(ownerAttr) ~= tostring(lp.UserId) then
         return true
       end
     end
 
     return false
+  end
+
+  local function findLobbyImAlreadyStandingIn(myPos)
+    if not myPos then return nil, nil end
+    local lobbiesFolder = workspace:FindFirstChild("Lobbies")
+    if not lobbiesFolder then return nil, nil end
+
+    for _, child in ipairs(lobbiesFolder:GetChildren()) do
+      if ALLOWED_LOBBY_ROOMS[tostring(child.Name)] then
+        local hb = getLobbyHitbox(child)
+        if hb and isPositionInsideHitbox(myPos, hb, 3.0) and not isOtherPlayerInLobby(child, hb) then
+          return child, hb
+        end
+      end
+    end
+    return nil, nil
   end
 
   local function isLobbyOccupiedBeforeEntry(lobbyModel, hitbox)
@@ -81,17 +116,16 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return false
   end
 
-  local function getLobbyHitbox(obj)
-    if not obj then return nil end
-    local hb = obj:FindFirstChild("Hitbox", true)
-    if hb and hb:IsA("BasePart") then return hb end
-    if obj:IsA("BasePart") then return obj end
-    return nil
-  end
+  local function findAvailableLobby(myPos)
+    -- 1. Check if we are already standing inside Room 1-3 first
+    local currentModel, currentHb = findLobbyImAlreadyStandingIn(myPos)
+    if currentModel and currentHb then
+      return currentModel, currentHb, true
+    end
 
-  local function findAvailableLobby()
+    -- 2. Otherwise scan empty rooms 1-3
     local lobbiesFolder = workspace:FindFirstChild("Lobbies")
-    if not lobbiesFolder then return nil, nil end
+    if not lobbiesFolder then return nil, nil, false end
 
     local candidates = {}
     for _, child in ipairs(lobbiesFolder:GetChildren()) do
@@ -111,48 +145,70 @@ if game.PlaceId == LOBBY_PLACE_ID then
 
     for _, entry in ipairs(candidates) do
       if not isLobbyOccupiedBeforeEntry(entry.model, entry.hitbox) then
-        return entry.model, entry.hitbox
+        return entry.model, entry.hitbox, false
       end
     end
-    return nil, nil
+    return nil, nil, false
+  end
+
+  local function tryClickLobbyCreateButton()
+    local playerGui = lp:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return end
+    for _, desc in ipairs(playerGui:GetDescendants()) do
+      if desc:IsA("TextButton") and desc.Visible and desc.Active then
+        local txt = tostring(desc.Text or ""):lower()
+        if txt == "create" or txt == "start" or txt == "confirm" then
+          if type(firesignal) == "function" then
+            pcall(function() firesignal(desc.MouseButton1Click) end)
+            pcall(function() firesignal(desc.Activated) end)
+          end
+        end
+      end
+    end
   end
 
   local function joinAndSetSolo(lobbyModel)
     if not lobbyModel then return false end
-    local roomId = tostring(lobbyModel.Name)
+    local roomStr = tostring(lobbyModel.Name)
+    local roomNum = tonumber(roomStr)
+
+    print("[EndlessSurvivor - Lobby] Configuring Room " .. roomStr .. " for Solo (PartySize = 1)...")
 
     local okJoin, resJoin = pcall(function()
-      local joinArgs = { roomId }
       if JoinLobby:IsA("RemoteFunction") then
-        return JoinLobby:InvokeServer(unpack(joinArgs))
+        local r = JoinLobby:InvokeServer(roomStr)
+        if r == false and roomNum then
+          r = JoinLobby:InvokeServer(roomNum)
+        end
+        return r
       elseif JoinLobby:IsA("RemoteEvent") then
-        JoinLobby:FireServer(unpack(joinArgs))
+        JoinLobby:FireServer(roomStr)
+        if roomNum then JoinLobby:FireServer(roomNum) end
         return true
       end
       return false
     end)
-
-    if not okJoin or resJoin == false then
-      return false
-    end
 
     task.wait(0.2)
 
     local okSize, resSize = pcall(function()
-      local sizeArgs = { 1 }
       if SetPartySize:IsA("RemoteFunction") then
-        return SetPartySize:InvokeServer(unpack(sizeArgs))
+        return SetPartySize:InvokeServer(1)
       elseif SetPartySize:IsA("RemoteEvent") then
-        SetPartySize:FireServer(unpack(sizeArgs))
+        SetPartySize:FireServer(1)
         return true
       end
       return false
     end)
 
+    task.wait(0.15)
+    tryClickLobbyCreateButton()
+
+    print("[EndlessSurvivor - Lobby] JoinLobby:", okJoin, tostring(resJoin), "| SetPartySize(1):", okSize, tostring(resSize))
     return okSize and (resSize ~= false)
   end
 
-  print("[EndlessSurvivor - Lobby] Scanning lobbies (1-3) & waiting for empty slot...")
+  print("[EndlessSurvivor - Lobby] Scanning lobbies (1-3) & checking current room...")
 
   local targetLobby, targetHitbox = nil, nil
   local enteredSince = 0
@@ -163,6 +219,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
   local targetAssignedAt = 0
   local lockedInCurrentRoom = false
   local configuredForCurrent = false
+  local attemptCount = 0
 
   while isAlive() and game.PlaceId == LOBBY_PLACE_ID do
     local char = lp.Character
@@ -175,6 +232,20 @@ if game.PlaceId == LOBBY_PLACE_ID then
     end
 
     local now = os.clock()
+    local myPos = hrp.Position
+
+    -- Check if we are already standing inside a lobby hitbox even if target wasn't set yet
+    if not lockedInCurrentRoom then
+      local standingModel, standingHb = findLobbyImAlreadyStandingIn(myPos)
+      if standingModel and standingHb then
+        targetLobby = standingModel
+        targetHitbox = standingHb
+        lockedInCurrentRoom = true
+        enteredSince = now
+        waypoints = {}
+        print("[EndlessSurvivor - Lobby] Detected character inside Room " .. tostring(targetLobby.Name) .. ", locking room!")
+      end
+    end
 
     local invalidTarget = (not targetHitbox) or (not targetHitbox.Parent)
     if not invalidTarget and lockedInCurrentRoom then
@@ -188,30 +259,33 @@ if game.PlaceId == LOBBY_PLACE_ID then
     end
 
     if invalidTarget then
-      targetLobby, targetHitbox = findAvailableLobby()
+      local alreadyInside = false
+      targetLobby, targetHitbox, alreadyInside = findAvailableLobby(myPos)
       targetAssignedAt = now
-      enteredSince = 0
-      lockedInCurrentRoom = false
+      enteredSince = alreadyInside and now or 0
+      lockedInCurrentRoom = alreadyInside
       configuredForCurrent = false
+      attemptCount = 0
       waypoints = {}
       wpIdx = 1
       lastPathCalc = 0
       if not targetHitbox then
-        hum:MoveTo(hrp.Position)
+        hum:MoveTo(myPos)
         task.wait(0.5)
         continue
+      else
+        print("[EndlessSurvivor - Lobby] Target Room:", tostring(targetLobby.Name), "| AlreadyInside:", tostring(alreadyInside))
       end
     end
 
     local hbPos = targetHitbox.Position
-    local flatDist = Vector3.new(hrp.Position.X - hbPos.X, 0, hrp.Position.Z - hbPos.Z).Magnitude
-    local withinBox = flatDist <= math.max(6.5, math.max(targetHitbox.Size.X, targetHitbox.Size.Z) * 0.75)
+    local withinBox = isPositionInsideHitbox(myPos, targetHitbox, 2.5)
 
     if not withinBox and not lockedInCurrentRoom then
       enteredSince = 0
       if now - lastPathCalc >= 1.0 or #waypoints == 0 then
         lastPathCalc = now
-        local ok = pcall(function() lobbyPath:ComputeAsync(hrp.Position, hbPos) end)
+        local ok = pcall(function() lobbyPath:ComputeAsync(myPos, hbPos) end)
         if ok and lobbyPath.Status == Enum.PathStatus.Success then
           waypoints = lobbyPath:GetWaypoints()
           wpIdx = 2
@@ -226,7 +300,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
           hum.Jump = true
         end
         hum:MoveTo(wp.Position)
-        if (Vector3.new(wp.Position.X - hrp.Position.X, 0, wp.Position.Z - hrp.Position.Z)).Magnitude < 4.5 then
+        if (Vector3.new(wp.Position.X - myPos.X, 0, wp.Position.Z - myPos.Z)).Magnitude < 4.5 then
           wpIdx = wpIdx + 1
         end
       else
@@ -239,12 +313,10 @@ if game.PlaceId == LOBBY_PLACE_ID then
         enteredSince = now
       end
 
-      if not configuredForCurrent and (now - enteredSince) >= 0.25 and (now - lastFireAt) >= 1.5 then
+      if not configuredForCurrent and (now - enteredSince) >= 0.2 and (now - lastFireAt) >= 1.5 then
         lastFireAt = now
-        if joinAndSetSolo(targetLobby) then
-          configuredForCurrent = true
-        elseif (now - enteredSince) >= 4.0 then
-          -- Retry once if initial invoke returned false while already inside the pad
+        attemptCount = attemptCount + 1
+        if joinAndSetSolo(targetLobby) or attemptCount >= 3 then
           configuredForCurrent = true
         end
       end
