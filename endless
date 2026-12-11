@@ -1,4 +1,4 @@
--- Endless Night Solo Survivor (Project Main - loopws + Lobby Auto-Detect/Join & SetPartySize(1))
+-- Endless Night Solo Survivor (Project Main - loopws + Lobby Auto-Detect/Join & SetPartySize(1) + 10-Stud Retreat)
 local FULL_SOURCE = [=[
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -23,6 +23,7 @@ end
 local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
 local ALLOWED_LOBBY_ROOMS = { ["1"] = true, ["2"] = true, ["3"] = true }
+local LOBBY_RETREAT_STUDS = 10
 
 -- Lobby Auto-Join when in Lobby Place
 if game.PlaceId == LOBBY_PLACE_ID then
@@ -151,6 +152,51 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return nil, nil, false
   end
 
+  local function retreatBeforeNextRoom(char, hum, hrp, stolenPos, distStuds)
+    if not (char and hum and hrp and hum.Health > 0) then return end
+    local myPos = hrp.Position
+    local backDir
+    if stolenPos then
+      local away = Vector3.new(myPos.X - stolenPos.X, 0, myPos.Z - stolenPos.Z)
+      backDir = (away.Magnitude > 0.1) and away.Unit or -hrp.CFrame.LookVector
+    else
+      backDir = -hrp.CFrame.LookVector
+    end
+    backDir = Vector3.new(backDir.X, 0, backDir.Z)
+    if backDir.Magnitude < 0.05 then
+      backDir = Vector3.new(0, 0, -1)
+    else
+      backDir = backDir.Unit
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = { char }
+
+    local targetDist = math.max(1, distStuds or LOBBY_RETREAT_STUDS)
+    local hit = workspace:Raycast(myPos + Vector3.new(0, 1.5, 0), backDir * targetDist, rayParams)
+    if hit then
+      targetDist = math.max(0, hit.Distance - 2.0)
+    end
+    if targetDist < 1 then return end
+
+    local retreatPos = myPos + (backDir * targetDist)
+    local walkSpd = math.max(12, hum.WalkSpeed)
+    local deadline = os.clock() + (targetDist / walkSpd) + 0.5
+
+    print("[EndlessSurvivor - Lobby] Room stolen/invalid -> retreating " .. string.format("%.1f", targetDist) .. " studs before next room")
+    while isAlive() and game.PlaceId == LOBBY_PLACE_ID and os.clock() < deadline do
+      if not (char.Parent and hum.Health > 0) then break end
+      local curPos = hrp.Position
+      hum:MoveTo(retreatPos)
+      local flatDist = Vector3.new(retreatPos.X - curPos.X, 0, retreatPos.Z - curPos.Z).Magnitude
+      if flatDist <= 1.5 then
+        break
+      end
+      task.wait(0.05)
+    end
+  end
+
   local function tryClickLobbyCreateButton()
     local playerGui = lp:FindFirstChildOfClass("PlayerGui")
     if not playerGui then return end
@@ -211,6 +257,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
   print("[EndlessSurvivor - Lobby] Scanning lobbies (1-3) & checking current room...")
 
   local targetLobby, targetHitbox = nil, nil
+  local lastStolenPos = nil
   local enteredSince = 0
   local lastFireAt = 0
   local lastPathCalc = 0
@@ -241,6 +288,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
         targetLobby = standingModel
         targetHitbox = standingHb
         lockedInCurrentRoom = true
+        lastStolenPos = nil
         enteredSince = now
         waypoints = {}
         print("[EndlessSurvivor - Lobby] Detected character inside Room " .. tostring(targetLobby.Name) .. ", locking room!")
@@ -259,8 +307,24 @@ if game.PlaceId == LOBBY_PLACE_ID then
     end
 
     if invalidTarget then
+      if targetHitbox and targetHitbox.Parent then
+        local okPos, p = pcall(function() return targetHitbox:GetPivot().Position end)
+        if okPos and typeof(p) == "Vector3" then
+          lastStolenPos = p
+        end
+      end
+
       local alreadyInside = false
-      targetLobby, targetHitbox, alreadyInside = findAvailableLobby(myPos)
+      local nextLobby, nextHb
+      nextLobby, nextHb, alreadyInside = findAvailableLobby(myPos)
+
+      if nextHb and not alreadyInside and lastStolenPos then
+        retreatBeforeNextRoom(char, hum, hrp, lastStolenPos, LOBBY_RETREAT_STUDS)
+        myPos = hrp.Position
+      end
+
+      targetLobby, targetHitbox = nextLobby, nextHb
+      lastStolenPos = nil
       targetAssignedAt = now
       enteredSince = alreadyInside and now or 0
       lockedInCurrentRoom = alreadyInside
