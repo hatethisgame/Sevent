@@ -26,6 +26,7 @@ end
 local LOBBY_PLACE_ID = 80046280333935
 local LOBBY_OCCUPIED_RADIUS = 9
 local LOBBY_TARGET_PARTY_SIZE = 1
+local LOBBY_ROOM_IDS = { "1", "2", "3" }
 
 if game.PlaceId == LOBBY_PLACE_ID then
   local lobbyPath = PathfindingService:CreatePath({AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true})
@@ -75,45 +76,23 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return false
   end
 
-  local function getLobbyHitbox(obj)
-    if not obj then return nil end
-    local hb = obj:FindFirstChild("Hitbox", true)
-    if hb and hb:IsA("BasePart") then return hb end
-    if obj:IsA("BasePart") then return obj end
-    return nil
-  end
-
-  local function isAllowedLobbyRoom(roomModel)
-    if not roomModel then return false end
-    local num = tonumber(roomModel.Name)
-    return num == 1 or num == 2 or num == 3
+  local function getRoomAndHitbox(roomId)
+    local lobbiesFolder = workspace:FindFirstChild("Lobbies")
+    if not lobbiesFolder then return nil, nil end
+    local roomModel = lobbiesFolder:FindFirstChild(roomId)
+    if not roomModel then return nil, nil end
+    local hb = roomModel:FindFirstChild("Hitbox")
+    if hb and hb:IsA("BasePart") then
+      return roomModel, hb
+    end
+    return roomModel, nil
   end
 
   local function findAvailableLobby()
-    local lobbiesFolder = workspace:FindFirstChild("Lobbies")
-    if not lobbiesFolder then return nil, nil end
-
-    local candidates = {}
-    for _, child in ipairs(lobbiesFolder:GetChildren()) do
-      if isAllowedLobbyRoom(child) then
-        local hb = getLobbyHitbox(child)
-        if hb then
-          table.insert(candidates, {
-            model = child,
-            hitbox = hb,
-            roomNum = tonumber(child.Name),
-          })
-        end
-      end
-    end
-
-    table.sort(candidates, function(a, b)
-      return (a.roomNum or 999) < (b.roomNum or 999)
-    end)
-
-    for _, entry in ipairs(candidates) do
-      if not isLobbyOccupied(entry.model, entry.hitbox) then
-        return entry.model, entry.hitbox
+    for _, roomId in ipairs(LOBBY_ROOM_IDS) do
+      local roomModel, hb = getRoomAndHitbox(roomId)
+      if roomModel and hb and not isLobbyOccupied(roomModel, hb) then
+        return roomModel, hb
       end
     end
     return nil, nil
@@ -124,10 +103,11 @@ if game.PlaceId == LOBBY_PLACE_ID then
     local lobbyId = tostring(lobbyModel.Name)
 
     local okJoin, joinedRes = pcall(function()
+      local joinArgs = { lobbyId }
       if joinLobbyRF:IsA("RemoteFunction") then
-        return joinLobbyRF:InvokeServer(lobbyId)
+        return joinLobbyRF:InvokeServer(unpack(joinArgs))
       elseif joinLobbyRF:IsA("RemoteEvent") then
-        joinLobbyRF:FireServer(lobbyId)
+        joinLobbyRF:FireServer(unpack(joinArgs))
         return true
       end
       return false
@@ -140,10 +120,11 @@ if game.PlaceId == LOBBY_PLACE_ID then
     task.wait(0.2)
 
     local okSize, sizeRes = pcall(function()
+      local sizeArgs = { LOBBY_TARGET_PARTY_SIZE }
       if setPartySizeRF:IsA("RemoteFunction") then
-        return setPartySizeRF:InvokeServer(LOBBY_TARGET_PARTY_SIZE)
+        return setPartySizeRF:InvokeServer(unpack(sizeArgs))
       elseif setPartySizeRF:IsA("RemoteEvent") then
-        setPartySizeRF:FireServer(LOBBY_TARGET_PARTY_SIZE)
+        setPartySizeRF:FireServer(unpack(sizeArgs))
         return true
       end
       return false
@@ -152,7 +133,7 @@ if game.PlaceId == LOBBY_PLACE_ID then
     return okSize and (sizeRes ~= false)
   end
 
-  print("[EndlessSurvivor - Lobby] Scanning lobbies 1-3 & waiting for empty slot...")
+  print("[EndlessSurvivor - Lobby] Scanning workspace.Lobbies[1..3].Hitbox...")
 
   local targetLobby, targetHitbox = nil, nil
   local enteredSince = 0
